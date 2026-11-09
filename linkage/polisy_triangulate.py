@@ -713,6 +713,109 @@ def _one_firm_per_employer(df, col):
     return df
 
 
+NAME_MATCH_COLUMNS = [
+    ("vrid", "vrid"), ("gvkey", "gvkey"), ("status", "status"), ("accept", "accept (1 / 0)"), ("note", "note"),
+    ("vr_name", "VRscores employer"), ("comp_name", "Compustat company"), ("r1_tier", "tier"),
+    ("r1_method", "method"), ("r1_score", "name score"), ("vr_workers_window", "VRscores workers (largest year)"),
+    ("comp_years", "Compustat years"), ("comp_emp_median", "Compustat employees (thousands, median)"),
+    ("size_ratio_median", "VRscores / Compustat (median)"), ("size_status", "size over the years"),
+    ("employer_firms", "companies this employer matches"), ("vr_same_name_n", "VRscores employers with this name"),
+    ("comp_name_n", "Compustat companies with this name"), ("in_module04", "in module 04 (2015)"),
+    ("name_norm", "cleaned name")]
+
+
+def name_match(base=None, paths=None, settings=None):
+    """Step 1 on its own: match VRscores employers to Compustat companies by name, on every year in name_years
+    (2012-2022), with no patents, no DISCERN and no two-source rule.
+
+    Writes POLISY/linkage/name_match/vr_compustat_name_match.xlsx (sheets 'How to read', 'Summary', 'Matches') and the
+    same rows as .csv. Every pair gets a status:
+      clear                    exact or strong fuzzy name (tier high or medium), the name belongs to one Compustat
+                               company and one VRscores employer (or one holding 90% of its workers), one company
+      check: several companies the employer's name matches more than one company
+      check: name not unique   the cleaned name belongs to several companies or several employers
+      check: weak match        tier low (a fuzzy name whose size does not fit)
+    The size columns are shown for the reader; they do not decide the status beyond module 04's tiers.
+    Reads names, years and worker counts only."""
+    S = _settings(settings)
+    P = _paths(base, paths)
+    out = P["out"] / "name_match"
+    out.mkdir(parents=True, exist_ok=True)
+    norm, norm_src = _norm_fn()
+    y0, y1 = (int(x) for x in S["name_years"])
+    vr_path = _resolve(P, "vr_employer", True, "Run the lab notebook's cell 3 with RUN_POLISY_DA = True first.")
+    comp_src = _compustat_source(P)
+    log(f"name match {y0}-{y1} (names cleaned with {norm_src}): {vr_path} | {comp_src[0]}")
+    c = _con(P["out"])
+    try:
+        emp = _vr_employers(c, vr_path, S, norm)
+        comp = _read_compustat(comp_src)
+        r1, firm_n = _name_route(c, emp, comp, S, norm)
+        df = _size_evidence(c, r1, comp, S)
+    finally:
+        c.close()
+    w = comp[(comp.fyear >= y0) & (comp.fyear <= y1)]
+    firms = w.dropna(subset=["conm"]).sort_values(["gvkey", "fyear"]).groupby("gvkey").agg(
+        comp_name=("conm", "last"), first=("fyear", "min"), last=("fyear", "max"), comp_emp_median=("emp", "median"))
+    firms["comp_years"] = firms["first"].astype(str) + "-" + firms["last"].astype(str)
+    df = df.merge(emp[["vrid", "vr_name", "name_norm", "vr_workers_window", "vr_same_name_n", "vr_name_ok"]],
+                  on="vrid", how="left").merge(firms[["comp_name", "comp_years", "comp_emp_median"]],
+                                               left_on="gvkey", right_index=True, how="left")
+    df["comp_name_n"] = df.gvkey.map(firm_n).fillna(1).astype(int)
+    strong = df.r1_tier.isin(["high", "medium"])
+    df["employer_firms"] = df.vrid.map(df[strong].groupby("vrid").gvkey.nunique()).fillna(0).astype(int)
+    unique = df.vr_name_ok.eq(True) & (df.comp_name_n <= 1)
+    df["status"] = np.select([~strong, df.employer_firms > 1, ~unique],
+                             ["check: weak match", "check: several companies", "check: name not unique"], "clear")
+    cw_path = _resolve(P, "name_match")
+    if cw_path is not None:
+        m04 = _route1(cw_path)
+        df["in_module04"] = pd.MultiIndex.from_frame(df[["vrid", "gvkey"]]).isin(
+            pd.MultiIndex.from_frame(m04[["vrid", "gvkey"]]))
+    else:
+        df["in_module04"] = np.nan
+    df["accept"], df["note"] = None, None
+    order = {"clear": 0, "check: several companies": 1, "check: name not unique": 2, "check: weak match": 3}
+    df = df.assign(_o=df.status.map(order)).sort_values(["_o", "vr_workers_window"], ascending=[True, False])
+    for k in ("size_ratio_median", "comp_emp_median"):
+        df[k] = df[k].round(4)
+    rows = df[[k for k, _ in NAME_MATCH_COLUMNS]].rename(columns=dict(NAME_MATCH_COLUMNS))
+    rows.to_csv(out / "vr_compustat_name_match.csv", index=False)
+
+    clear = df[df.status == "clear"]
+    summ = [("VRscores employers with at least %d workers in some year %d-%d" % (S["min_workers"], y0, y1),
+             int((emp.vr_workers_window >= S["min_workers"]).sum()), "", ""),
+            ("Compustat companies with a fiscal year in %d-%d" % (y0, y1), int(w.gvkey.nunique()), "", ""),
+            ("Employer-company pairs found by name", len(df), df.vrid.nunique(), df.gvkey.nunique())]
+    for s_ in order:
+        x = df[df.status == s_]
+        summ.append(("  " + s_, len(x), x.vrid.nunique(), x.gvkey.nunique()))
+    summ.append(("VRscores workers at clear matches (largest year, summed)",
+                 int(clear.drop_duplicates("vrid").vr_workers_window.sum()), "", ""))
+    if cw_path is not None:
+        summ.append(("Clear matches also in module 04's 2015 match", int(clear.in_module04.sum()), "", ""))
+        summ.append(("Clear matches new with every year %d-%d" % (y0, y1), int((~clear.in_module04).sum()), "", ""))
+    summ = pd.DataFrame(summ, columns=["measure", "pairs (or count)", "employers", "companies"])
+    with pd.ExcelWriter(out / "vr_compustat_name_match.xlsx") as x:
+        pd.DataFrame({"How to read": [
+            "Prepared for the Research Team", "",
+            f"VRscores employers matched to Compustat companies by name, on every year {y0}-{y1}. No patents, DISCERN "
+            "or other sources are used.",
+            "Names are cleaned (legal endings such as Inc. and Corp. and punctuation dropped), then matched exactly, "
+            f"or by a fuzzy score of at least {S['name_fuzzy_min']} among names starting with the same word.",
+            "tier: high = exact name and VRscores workers between 0.2% and 150% of Compustat employees; medium = exact "
+            "name with the size outside that range, or a fuzzy score of 95+ with the size inside it; low = the rest.",
+            "status: clear = strong name, unique on both sides, one company. The 'check' rows need a person: fill "
+            "'accept (1 / 0)' and 'note'.",
+            "Decide on names, sizes, company websites and 10-K subsidiary lists only. Never use party, donation, DIPI or "
+            "VRscores share data."]}).to_excel(x, sheet_name="How to read", index=False)
+        summ.to_excel(x, sheet_name="Summary", index=False)
+        rows.to_excel(x, sheet_name="Matches", index=False)
+    print(summ.to_string(index=False))
+    log(f"wrote {out / 'vr_compustat_name_match.xlsx'}")
+    return df.drop(columns=["_o"])
+
+
 def build_links(base=None, paths=None, settings=None, note=""):
     """Step A. Build every candidate pair, its evidence and match type, the link sets, the tables and the review list,
     and freeze the result (protocol.json). Reads no political variable."""

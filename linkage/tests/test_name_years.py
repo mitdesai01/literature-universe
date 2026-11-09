@@ -73,6 +73,17 @@ narrow = tri.build_links(settings={"name_years": (2015, 2015)})
 check("window 2015-2015 behaves like one year: Kappa and Lambda missed",
       firm_of(narrow, "v_kappa") == set() and firm_of(narrow, "v_lambda") == set())
 
+# step 1 on its own: the name match without patents, DISCERN or the two-source rule
+nm = tri.name_match()
+st = nm.set_index("vrid").status
+check("name_match: all four employers are clear matches", (st == "clear").all() and len(st) == 4)
+check("name_match: Kappa is marked new (not in module 04)", not nm.loc[nm.vrid == "v_kappa", "in_module04"].any())
+check("name_match: workbook written", (BASE / "linkage/name_match/vr_compustat_name_match.xlsx").exists())
+book = pd.ExcelFile(BASE / "linkage/name_match/vr_compustat_name_match.xlsx")
+check("name_match: workbook has its three sheets", book.sheet_names == ["How to read", "Summary", "Matches"])
+gv = pd.read_excel(BASE / "linkage/name_match/vr_compustat_name_match.xlsx", sheet_name="Matches", dtype=str).gvkey
+check("name_match: gvkey keeps its leading zeros", gv.str.len().eq(6).all())
+
 shutil.rmtree(tmp, ignore_errors=True)
 print(f"\n{sum(checks)}/{len(checks)} checks passed")
 sys.exit(0 if all(checks) else 1)

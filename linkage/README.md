@@ -37,6 +37,12 @@ It reports how many name-check pairs the model also finds, how many new pairs it
 size check agrees with them. The threshold (0.85) and margin (0.03) are starting values to calibrate with
 `threshold_sweep.csv` and the hand check, not established standards.
 
+## Step 1 on its own: the name match (`tri.name_match()`)
+
+Matches VRscores employers to Compustat companies by name only, on every year 2012-2022, with no patents, DISCERN or
+two-source rule. Writes `POLISY/linkage/name_match/vr_compustat_name_match.xlsx`: every pair with its tier and a status
+(clear, or one of three reasons to check by hand). Needs only the VRscores employer file and Compustat.
+
 ## Name match years (version 1.3)
 
 The name check (E1) now uses every Compustat year from 2012 to 2022, not module 04's single year (2015): a firm listed
