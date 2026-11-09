@@ -9,9 +9,11 @@ Why
   linked sample is shown, and precision is measured by a blind hand audit.
 
 The evidence for a pair (VRscores employer, GVKEY)
-  E1  Compustat name   the employer's name matches the firm's Compustat name (POLISY module 04, high or medium tier), and
-                       the name is unique on both sides: no other Compustat firm has it, and the employer holds at least
-                       90% of the workers of all VRscores employers with the same cleaned name
+  E1  Compustat name   the employer's name matches one of the firm's Compustat names in any year of name_years
+                       (2012-2022; module 04's tiers and fuzzy rule, high or medium tier), and the name is unique on
+                       both sides: no other Compustat firm has it in those years, and the employer holds at least 90% of
+                       the workers of all VRscores employers with the same cleaned name. Version 1.2 and earlier used
+                       module 04's file instead (Compustat 2015 only); settings={"name_source": "module04"} restores it.
   E2  patent route     the employer's name equals a patent owner's name (PatentsView assignee), and DISCERN 2.0 gives at
                        least 80% of that owner's patents granted 2008-2021 to this GVKEY (and links at least half of them)
   E3  DISCERN names    the employer's name is on DISCERN's own list of this firm's names and subsidiaries, and on no
@@ -73,11 +75,16 @@ try:
 except ImportError as e:  # pragma: no cover
     raise SystemExit("polisy_triangulate needs duckdb: run  pip install duckdb  first") from e
 
-__version__ = "1.2 (2026-10-20)"
+__version__ = "1.3 (2026-11-09)"
 
 # ----------------------------------------------------------------------------------------------- settings
 SETTINGS = {
-    "match_year": 2015,             # the Compustat fiscal year of module 04's name match
+    "name_source": "window",        # "window": the name match below, on every year in name_years;
+                                    # "module04": module 04's one-year match (cw_vrid_gvkey.csv), as before version 1.3
+    "name_years": (2012, 2022),     # years the name match uses: a firm in Compustat, or an employer with min_workers,
+                                    # in any of these years can be matched (VRscores-DIPI overlap)
+    "name_fuzzy_min": 90,           # fuzzy name score (token sort ratio) a pair needs to be a candidate (module 04's)
+    "match_year": 2015,             # module 04's year: kept for the module 04 comparison and the baseline set
     "min_workers": 25,              # VRscores employers below this in every year are left out (module 04's rule)
     "vr_dominance": 0.90,           # share of same-name workers an employer must hold for its name to count as unique
     "patent_years": (2008, 2021),   # grant years whose patents decide who owns an assignee (DISCERN ends in 2021)
@@ -412,10 +419,13 @@ def _vr_employers(c, path, S, norm):
     emp = c.execute(f"""SELECT vrid, coalesce(max(name) FILTER (WHERE year = {int(S['match_year'])}), arg_max(name, year))
                                    AS vr_name, max(workers) AS vr_workers_max,
                                max(workers) FILTER (WHERE year = {int(S['match_year'])}) AS vr_workers_match_year,
+                               max(workers) FILTER (WHERE year BETWEEN {int(S['name_years'][0])}
+                                                    AND {int(S['name_years'][1])}) AS vr_workers_window,
                                min(year) AS vr_first_year, max(year) AS vr_last_year
                         FROM vr WHERE name IS NOT NULL GROUP BY vrid""").df()
     emp["name_norm"] = _clean(emp.vr_name, norm)
     emp["vr_workers_max"] = emp.vr_workers_max.fillna(0)
+    emp["vr_workers_window"] = emp.vr_workers_window.fillna(0)
     g = emp[emp.name_norm != ""].groupby("name_norm").vr_workers_max
     emp["vr_same_name_n"] = emp.name_norm.map(g.size()).fillna(0).astype(int)
     tot = emp.name_norm.map(g.sum())
@@ -429,6 +439,7 @@ def _vr_employers(c, path, S, norm):
 
 
 def _route1(path):
+    """Module 04's name match (cw_vrid_gvkey.csv): one Compustat year (module 04's default 2015)."""
     cw = pd.read_csv(path, dtype={"gvkey": str, "vrid": str}, low_memory=False)
     need = {"gvkey", "vrid", "tier"}
     if not need <= set(cw.columns):
@@ -446,10 +457,68 @@ def _route1(path):
     out = cw[["vrid", "gvkey", "tier", "method", "score", "accept"]].rename(
         columns={"tier": "r1_tier", "method": "r1_method", "score": "r1_score", "accept": "cw_accept"})
     out["r1"] = True
-    log(f"route 1 (module 04's name match): {len(out):,} candidate pairs, "
+    log(f"module 04's name match: {len(out):,} candidate pairs, "
         + ", ".join(f"{k} {v:,}" for k, v in out.r1_tier.value_counts().items())
         + f"; accept filled by hand for {int(out.cw_accept.notna().sum()):,}")
     return out
+
+
+def _name_route(c, emp, comp, S, norm):
+    """The name match on every year in S['name_years'] (replaces module 04's one-year match).
+
+    Compustat side: every firm with a fiscal year in the window, under every name it has in those years. VRscores side:
+    every employer with at least min_workers matched workers in some year of the window. Pairs: the same cleaned name
+    (exact), else a fuzzy score of at least name_fuzzy_min within the same first word (module 04's method). Tiers follow
+    module 04, with the size test over the window instead of one year: high = exact name and VRscores workers between
+    0.2% and 150% of Compustat employees (median over the overlapping years); medium = exact name with the size out of
+    range or unknown, or fuzzy score >= 95 with the size in range; low = the rest. Returns the pairs and, per firm, how
+    many firms share its cleaned name in the window (for the uniqueness rule of E1)."""
+    y0, y1 = (int(x) for x in S["name_years"])
+    w = comp[(comp.fyear >= y0) & (comp.fyear <= y1)].dropna(subset=["conm"])
+    names = w[["gvkey", "conm"]].drop_duplicates()
+    names = names.assign(name_norm=_clean(names.conm, norm))
+    names = names[names.name_norm != ""].drop_duplicates(["gvkey", "name_norm"])
+    shared = names.groupby("name_norm").gvkey.nunique()
+    names["comp_name_n"] = names.name_norm.map(shared)
+    firm_n = names.groupby("gvkey").comp_name_n.max()
+    pool = emp[(emp.vr_workers_window >= S["min_workers"]) & (emp.name_norm != "")][["vrid", "name_norm"]]
+    exact = names.merge(pool, on="name_norm").assign(method="exact", score=100.0)[["vrid", "gvkey", "method", "score"]]
+    rows = [exact]
+    try:
+        from rapidfuzz import fuzz, process
+        have_rf = True
+    except ImportError:
+        have_rf = False
+        log("name match: rapidfuzz is not installed, so exact names only (pip install rapidfuzz for fuzzy names)")
+    if have_rf and len(pool):
+        pn = pool.name_norm.to_numpy()
+        blocks = {}
+        for i, n in enumerate(pn):
+            blocks.setdefault(n.split()[0], []).append(i)
+        fz = []
+        for f in names[~names.gvkey.isin(set(exact.gvkey))].itertuples(index=False):
+            idx = blocks.get(f.name_norm.split()[0], [])
+            if not idx:
+                continue
+            for _, sc, j in process.extract(f.name_norm, pn[idx], scorer=fuzz.token_sort_ratio, limit=3,
+                                            score_cutoff=S["name_fuzzy_min"]):
+                fz.append((pool.vrid.iloc[idx[j]], f.gvkey, "fuzzy", float(sc)))
+        if fz:
+            rows.append(pd.DataFrame(fz, columns=["vrid", "gvkey", "method", "score"]))
+    cand = pd.concat(rows, ignore_index=True)
+    cand = cand.sort_values("score", ascending=False).drop_duplicates(["vrid", "gvkey"])
+    size = _size_evidence(c, cand[["vrid", "gvkey"]], comp, {**S, "size_years": (y0, y1)})
+    cand = cand.merge(size[["vrid", "gvkey", "size_ratio_median"]], on=["vrid", "gvkey"], how="left")
+    ok = cand.size_ratio_median.between(*S["size_ratio"])
+    exact_m = cand.method.eq("exact")
+    cand["r1_tier"] = np.select([exact_m & ok, exact_m, ok & (cand.score >= 95)], ["high", "medium", "medium"], "low")
+    out = cand.rename(columns={"method": "r1_method", "score": "r1_score"})[["vrid", "gvkey", "r1_tier", "r1_method",
+                                                                           "r1_score"]]
+    out["r1"] = True
+    log(f"name match {y0}-{y1}: {names.gvkey.nunique():,} Compustat firms, {len(pool):,} VRscores employers; "
+        f"{len(out):,} candidate pairs, " + ", ".join(f"{k} {v:,}" for k, v in out.r1_tier.value_counts().items())
+        + f"; {int((firm_n > 1).sum()):,} firms share a cleaned name with another firm in these years")
+    return out, firm_n
 
 
 def _decision_files(P):
@@ -655,9 +724,14 @@ def build_links(base=None, paths=None, settings=None, note=""):
     log(f"polisy_triangulate {__version__}: building links into {out} (names cleaned with {norm_src})")
     vr_path = _resolve(P, "vr_employer", True, "Run the lab notebook's cell 3 with RUN_POLISY_DA = True "
                                                "(module 02 builds it), so POLISY/polisy_da holds the VRscores Parquet.")
-    cw_path = _resolve(P, "name_match", True, "Module 04 builds keys/cw_vrid_gvkey.csv (cell 3, RUN_POLISY_DA = True).")
+    window = S["name_source"] == "window"
+    if S["name_source"] not in ("window", "module04"):
+        raise ValueError("settings['name_source'] must be 'window' or 'module04'")
+    cw_path = _resolve(P, "name_match", not window, "Module 04 builds keys/cw_vrid_gvkey.csv (cell 3, RUN_POLISY_DA = True).")
     comp_src = _compustat_source(P)
-    log(f"inputs: {vr_path} | {cw_path} | {comp_src[0]}" + (f" [{comp_src[1]}]" if comp_src[1] else ""))
+    log("name match: " + (f"every year {S['name_years'][0]}-{S['name_years'][1]}" if window
+                           else f"module 04's file ({S['match_year']})"))
+    log(f"inputs: {vr_path} | {cw_path or 'no module 04 file'} | {comp_src[0]}" + (f" [{comp_src[1]}]" if comp_src[1] else ""))
     c = _con(out)
     try:
         emp = _vr_employers(c, vr_path, S, norm)
@@ -675,14 +749,32 @@ def build_links(base=None, paths=None, settings=None, note=""):
         log(f"Compustat: {comp.gvkey.nunique():,} firms; {len(cy):,} in fiscal {S['match_year']}, "
             f"{int((cy.comp_name_n > 1).sum()):,} of them sharing a cleaned name with another firm")
 
-        r1 = _route1(cw_path)
-        hand = _hand(P, r1)
+        m04 = _route1(cw_path) if cw_path is not None else None
+        if window:
+            r1, firm_n = _name_route(c, emp, comp, S, norm)
+            firm["comp_name_n"] = firm.gvkey.map(firm_n)
+            if m04 is not None:      # module 04's hand-filled accept column still counts as a hand decision
+                r1 = r1.merge(m04[["vrid", "gvkey", "cw_accept"]], on=["vrid", "gvkey"], how="left")
+                both = r1.merge(m04[["vrid", "gvkey"]], on=["vrid", "gvkey"]).shape[0]
+                log(f"compared with module 04 ({S['match_year']} only): {both:,} pairs in both, "
+                    f"{len(r1) - both:,} found only with every year, {len(m04) - both:,} only in module 04")
+            else:
+                r1["cw_accept"] = np.nan
+        else:
+            r1 = m04
+        acc = r1[["vrid", "gvkey", "cw_accept"]]
+        if m04 is not None and window:
+            acc = pd.concat([acc, m04[["vrid", "gvkey", "cw_accept"]]]).dropna(subset=["cw_accept"]) \
+                .drop_duplicates(["vrid", "gvkey"])
+        hand = _hand(P, acc)
         vr_names = set(emp.loc[emp.vr_name_ok, "name_norm"])
         pr, fp_pr = _patent_route(c, P, S, norm, vr_names)
         dn, fp_dn = _discern_names(P, S, norm, vr_names)
 
         pool = emp[(emp.vr_workers_max >= S["min_workers"]) & emp.vr_name_ok]
         cand = [r1[["vrid", "gvkey"]]]
+        if m04 is not None:
+            cand.append(m04[["vrid", "gvkey"]])     # for the baseline set (module 04's rule)
         if pr is not None and len(pr):
             use = pr[pr.pr_usable]
             x = pool[pool.name_norm.isin(use.index)]
@@ -697,8 +789,14 @@ def build_links(base=None, paths=None, settings=None, note=""):
 
         # evidence
         df = pairs.merge(emp, on="vrid", how="left").merge(firm, on="gvkey", how="left")
-        df = df.merge(r1, on=["vrid", "gvkey"], how="left").merge(hand, on=["vrid", "gvkey"], how="left")
+        df = df.merge(r1.drop(columns=["cw_accept"]), on=["vrid", "gvkey"], how="left").merge(hand, on=["vrid", "gvkey"], how="left")
         df["r1"] = df.r1.eq(True)
+        if m04 is not None:
+            df = df.merge(m04[["vrid", "gvkey", "r1_tier", "cw_accept"]].rename(columns={"r1_tier": "m04_tier"}),
+                          on=["vrid", "gvkey"], how="left")
+        else:
+            df["m04_tier"], df["cw_accept"] = np.nan, np.nan
+        df["m04"] = df.m04_tier.notna()
         df["vr_name_ok"] = df.vr_name_ok.eq(True)
         missing_vr = int(df.vr_name.isna().sum())
         if missing_vr:
@@ -750,7 +848,7 @@ def build_links(base=None, paths=None, settings=None, note=""):
         df["set_main"] = df.match_type.isin(MAIN_TYPES) & ~blocked
         df["set_broad"] = (df.set_main | df.match_type.eq("hand_accepted") | (
             df.match_type.eq("single_source") & df.r1_tier.eq("high"))) & ~blocked
-        df["set_baseline"] = df.r1 & (df.cw_accept.eq(1) | (df.cw_accept.isna() & df.r1_tier.eq("high")))
+        df["set_baseline"] = df.m04 & (df.cw_accept.eq(1) | (df.cw_accept.isna() & df.m04_tier.eq("high")))
         for col in ("set_strict", "set_main", "set_broad"):
             df = _one_firm_per_employer(df, col)
 
@@ -760,7 +858,7 @@ def build_links(base=None, paths=None, settings=None, note=""):
                 "vr_name", "name_norm", "vr_workers_max", "vr_workers_match_year", "vr_first_year", "vr_last_year",
                 "vr_same_name_n", "vr_name_dominance", "vr_name_ok",
                 "comp_name", "comp_name_match_year", "comp_state", "comp_emp_match_year", "comp_name_n",
-                "r1", "r1_tier", "r1_method", "r1_score", "cw_accept", "hand", "hand_source",
+                "r1", "r1_tier", "r1_method", "r1_score", "m04", "m04_tier", "cw_accept", "hand", "hand_source",
                 "pr_example_assignee", "pr_total", "pr_linked", "pr_linked_share", "pr_owner", "pr_owner_patents",
                 "pr_owner_share", "pr_owners", "flag_patents_unowned", "dn_firms", "dn_gvkey",
                 "size_status", "size_years", "size_ratio_median", "size_max_jump", "size_corr",
@@ -778,7 +876,7 @@ def build_links(base=None, paths=None, settings=None, note=""):
             cw.to_csv(out / f"crosswalk_{s}.csv", index=False)
         _tables(links, out, S, float(emp.vr_workers_max.sum()))
         _review_list(links, out)
-        proto = _freeze(out, lp, S, note, {"vr_employer": _fingerprint(vr_path), "name_match": _fingerprint(cw_path),
+        proto = _freeze(out, lp, S, note, {"vr_employer": _fingerprint(vr_path), "name_match": _fingerprint(cw_path) if cw_path else None,
                                           "compustat": _fingerprint(comp_src[0]), **fp_pr, **fp_dn,
                                           "hand_decisions": [_fingerprint(f) for f in _decision_files(P)]}, norm_src)
         _readme(out)

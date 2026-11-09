@@ -14,6 +14,7 @@ No political variable is read while links are built.
 | `linkage_sensitivity.do` | Stata template: the thesis model once per link set |
 | `name_embed.py` | optional test of an embedding name matcher (the supervisor's `company_name_matcher`, or LinkTransformer) against the current name check; changes no link |
 | `tests/test_name_embed.py` | code-path test for `name_embed.py` with a stand-in model: `python tests/test_name_embed.py .` |
+| `tests/test_name_years.py` | code-path test for the multi-year name match: `python tests/test_name_years.py .` |
 | `tests/test_triangulate.py` | code-path test on small made-up files: `python tests/test_triangulate.py . --with-core <POLISY_DA folder>` |
 
 It reads the outputs of the POLISY pipeline and lab (module 04's name match, the VRscores Parquet, the lab's patent
@@ -35,3 +36,16 @@ ne.audit_result()
 It reports how many name-check pairs the model also finds, how many new pairs it proposes, and whether DISCERN or the
 size check agrees with them. The threshold (0.85) and margin (0.03) are starting values to calibrate with
 `threshold_sweep.csv` and the hand check, not established standards.
+
+## Name match years (version 1.3)
+
+The name check (E1) now uses every Compustat year from 2012 to 2022, not module 04's single year (2015): a firm listed
+after 2015 or delisted before it, and an employer that was small in 2015, can now be name-matched. Uniqueness is tested
+against every firm in those years. Module 04's file is still read, for comparison and for the baseline set.
+
+```python
+tri.build_links()                                         # every year 2012-2022 (default)
+tri.build_links(settings={"name_years": (2012, 2024)})    # another window
+tri.build_links(settings={"name_source": "module04"})     # the old 2015-only match, for comparison
+```
+`pip install rapidfuzz` for fuzzy names (otherwise exact names only).

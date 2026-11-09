@@ -4,9 +4,10 @@
 What it is
   An embedding model turns each company name into a vector; names of the same company end up close together even when
   spelled differently ("Intl Business Machines" / "IBM Corp"). This module runs such a model on every VRscores employer
-  name and every Compustat company name of the match year, keeps the close pairs, and reports what the model would add
-  to the linkage compared with module 04's name match. It changes no link: polisy_triangulate's rule (2 of 3 checks)
-  and its frozen links stay as they are. Use the outputs to decide, with a hand check, whether the model is worth adding.
+  name and every Compustat company with a fiscal year in the name-match years (2012-2022, polisy_triangulate's
+  name_years), keeps the close pairs, and reports what the model would add to the linkage compared with the name match.
+  It changes no link: polisy_triangulate's rule (2 of 3 checks) and its frozen links stay as they are. Use the
+  outputs to decide, with a hand check, whether the model is worth adding.
 
 Models (pick with SETTINGS["backend"] or match_names(settings={"backend": ...}))
   "cnm"              easonanalytica/cnm-multilingual-small-v2 through the company_name_matcher package (the model the
@@ -159,11 +160,14 @@ def match_names(base=None, paths=None, settings=None, encoder=None):
     try:
         emp = tri._vr_employers(c, vr_path, TS, norm)                # names, years, worker counts only
         comp = tri._read_compustat(comp_src)
-        cy = (comp[comp.fyear == TS["match_year"]].dropna(subset=["conm"])
-              .sort_values("gvkey").drop_duplicates("gvkey").reset_index(drop=True))
-        pool = emp[emp.vr_workers_max >= E["min_workers"]].dropna(subset=["vr_name"]).reset_index(drop=True)
-        log(f"name_embed {__version__}: {len(pool):,} VRscores employers (>= {E['min_workers']} workers) against "
-            f"{len(cy):,} Compustat firms of fiscal {TS['match_year']}")
+        y0, y1 = TS["name_years"]
+        win = comp[(comp.fyear >= y0) & (comp.fyear <= y1)].dropna(subset=["conm"])
+        cy = win.sort_values(["gvkey", "fyear"]).drop_duplicates("gvkey", keep="last").reset_index(drop=True)
+        emp15 = comp[comp.fyear == TS["match_year"]].drop_duplicates("gvkey").set_index("gvkey").emp
+        cy["emp"] = cy.gvkey.map(emp15)                                  # Compustat employees in 2015, for the sheet
+        pool = emp[emp.vr_workers_window >= E["min_workers"]].dropna(subset=["vr_name"]).reset_index(drop=True)
+        log(f"name_embed {__version__}: {len(pool):,} VRscores employers (>= {E['min_workers']} workers in some year "
+            f"{y0}-{y1}) against {len(cy):,} Compustat firms with a fiscal year in {y0}-{y1} (latest name)")
 
         enc, desc = encoder if encoder is not None else make_encoder(E["backend"], E["model"])
         t1 = time.time()
@@ -206,7 +210,7 @@ def match_names(base=None, paths=None, settings=None, encoder=None):
     sweep.to_csv(out / "threshold_sweep.csv", index=False)
     audit = _audit_sheet(cand, out, E)
     (out / "run.json").write_text(json.dumps({"version": __version__, "settings": E, "model": desc,
-                                              "compustat_year": TS["match_year"], "vr_employers": int(len(pool)),
+                                              "name_years": list(TS["name_years"]), "vr_employers": int(len(pool)),
                                               "compustat_firms": int(len(cy))}, indent=2, default=str))
     with pd.option_context("display.width", 200, "display.max_colwidth", 80):
         print(summ.to_string(index=False))
