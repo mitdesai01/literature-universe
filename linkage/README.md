@@ -12,7 +12,26 @@ No political variable is read while links are built.
 | `POLISY_linkage.ipynb` | the Colab notebook that runs the steps in order |
 | `Linkage_instructions.pdf` (`.tex`) | step-by-step instructions, including what goes in the paper |
 | `linkage_sensitivity.do` | Stata template: the thesis model once per link set |
+| `name_embed.py` | optional test of an embedding name matcher (the supervisor's `company_name_matcher`, or LinkTransformer) against the current name check; changes no link |
+| `tests/test_name_embed.py` | code-path test for `name_embed.py` with a stand-in model: `python tests/test_name_embed.py .` |
 | `tests/test_triangulate.py` | code-path test on small made-up files: `python tests/test_triangulate.py . --with-core <POLISY_DA folder>` |
 
 It reads the outputs of the POLISY pipeline and lab (module 04's name match, the VRscores Parquet, the lab's patent
 layer and DISCERN tables) and writes everything to POLISY/linkage in Google Drive.
+
+## Testing an embedding name matcher (`name_embed.py`)
+
+In Colab, after `tri.build_links()`:
+
+```python
+!pip install -q company-name-matcher            # brings sentence-transformers
+import name_embed as ne
+res = ne.match_names()                           # easonanalytica/cnm-multilingual-small-v2
+# res = ne.match_names(settings={"backend": "linktransformer"})   # LinkTransformer's company-name model
+# fill 'correct' in POLISY/linkage/name_embed/cnm/audit_new_matches.xlsx, then:
+ne.audit_result()
+```
+
+It reports how many name-check pairs the model also finds, how many new pairs it proposes, and whether DISCERN or the
+size check agrees with them. The threshold (0.85) and margin (0.03) are starting values to calibrate with
+`threshold_sweep.csv` and the hand check, not established standards.
