@@ -15,7 +15,7 @@ What it does
           examples per band and the comparison with module 04. No party, donation or DIPI ideology data are read.
 
 How to run (Colab, GPU runtime: Runtime > Change runtime type > GPU)
-  %pip install -q "git+https://github.com/easonanalytica/company_name_matcher@2ec1fdace79e17e4dd1df090d60b394f96588bf2"
+  (sentence-transformers is already in Colab; company_name_matcher is needed only for the easonanalytica model)
   import sys; sys.path.insert(0, "/content/drive/MyDrive/POLISY")
   import cnm_match_run as cmr
   cmr.CONFIG.update(COMP=..., DIPI=..., VR=...)      # only if your paths differ from the defaults
@@ -38,7 +38,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-__version__ = "1.0 (2026-11-29)"
+__version__ = "1.1 (2026-11-29)"
 
 BASE = Path(os.environ.get("POLISY_BASE", "/content/drive/MyDrive/POLISY"))
 CONFIG = {
@@ -48,10 +48,15 @@ CONFIG = {
     "PANEL": BASE / "polisy_da/data/panels/paper1_analytical.parquet",   # optional: the Paper-1 analytical sample
     "M04": BASE / "polisy_da/data/keys/cw_vrid_gvkey.csv",               # optional: module 04's name match
     "OUT": BASE / "polisy_da/data/keys/cnm",
-    "TAG": "v1",
+    "TAG": "v2",
     "FIRM_YEARS": (2012, 2021),
     "VR_YEARS": (2012, 2022),
-    "MODEL": "easonanalytica/cnm-multilingual-small-v2",
+    # The model that scores names. LinkTransformer's company-name model (Arora and Dell 2023) is the default: the
+    # suggested easonanalytica/cnm-multilingual-small-v2 gave every name nearly the same embedding in our tests
+    # (accuracy 0.52 on its authors' 127 test pairs, against 0.83 for this model). Any sentence-transformers model id
+    # works here; the easonanalytica model is run through company_name_matcher with its "$" marker.
+    "MODEL": "dell-research-harvard/lt-wikidata-comp-en",
+    "MODEL_REVISION": None,  # a Hugging Face commit id to pin the model; None = latest (recorded in the manifest)
     "PACKAGE_COMMIT": "2ec1fdace79e17e4dd1df090d60b394f96588bf2",
     "K": 10,                 # candidates kept per firm
     "CUTOFF": 0.85,          # automatic accept: top candidate at or above this score ...
@@ -245,25 +250,48 @@ def employer_list(C, norm):
 
 # ----------------------------------------------------------------------------------------------- step 5
 def make_encoder(C):
-    from company_name_matcher import CompanyNameMatcher
-    info = {"model": C["MODEL"], "package_commit": C["PACKAGE_COMMIT"]}
+    info = {"model": C["MODEL"]}
     try:
         from huggingface_hub import HfApi
-        info["model_revision"] = HfApi().model_info(C["MODEL"]).sha
+        info["model_revision"] = HfApi().model_info(C["MODEL"], revision=C.get("MODEL_REVISION")).sha
     except Exception as e:  # noqa: BLE001
         info["model_revision"] = f"not recorded ({type(e).__name__})"
-    m = CompanyNameMatcher(C["MODEL"], preprocess_fn=lambda n: "$" + n.strip(), use_cache=False)
     try:
         import torch
         info["device"] = "cuda" if torch.cuda.is_available() else "cpu"
     except ImportError:
         info["device"] = "?"
+    if C["MODEL"].startswith("easonanalytica/"):
+        from company_name_matcher import CompanyNameMatcher
+        info["package_commit"] = C["PACKAGE_COMMIT"]
+        m = CompanyNameMatcher(C["MODEL"], preprocess_fn=lambda n: "$" + n.strip(), use_cache=False)
+        raw = m.get_embeddings
+    else:
+        from sentence_transformers import SentenceTransformer
+        st = SentenceTransformer(C["MODEL"], revision=C.get("MODEL_REVISION"))
+        raw = lambda names: st.encode(list(names), batch_size=256, show_progress_bar=False)   # noqa: E731
 
     def enc(names, bs=4096):
-        out = [np.asarray(m.get_embeddings(names[i:i + bs]), dtype=np.float32) for i in range(0, len(names), bs)]
-        return np.vstack(out) if out else np.zeros((0, 384), dtype=np.float32)
-    enc.self_check = lambda a, b: float(m.compare_companies(a, b))
+        out = [np.asarray(raw(names[i:i + bs]), dtype=np.float32) for i in range(0, len(names), bs)]
+        return np.vstack(out) if out else np.zeros((0, 1), dtype=np.float32)
     return enc, info
+
+
+def sanity_check(enc):
+    """Stop before the long run if the model cannot tell names apart (the failure of the first run)."""
+    pairs = [("apple inc", "apple inc.", "high"), ("aar corp", "aar corp.", "high"),
+             ("abbott laboratories", "mpg ranch", "low"), ("aetna inc", "officemart inc", "low"),
+             ("american airlines group inc", "enforcement technology group inc", "low")]
+    E = _unit(enc([x for a, b, _ in pairs for x in (a, b)]))
+    rows = [(a, b, want, float(E[2 * i] @ E[2 * i + 1])) for i, (a, b, want) in enumerate(pairs)]
+    for a, b, want, sc in rows:
+        log(f"  sanity check: {a!r} vs {b!r} = {sc:.3f} (should be {want})")
+    hi = min(sc for *_, w, sc in rows if w == "high")
+    lo = max(sc for *_, w, sc in rows if w == "low")
+    if not hi > lo + 0.10:
+        raise RuntimeError("the model scores unrelated names as high as identical ones: stop. Try another MODEL, or "
+                           "older library versions, before running the match.")
+    return rows
 
 
 def _unit(x):
@@ -344,6 +372,7 @@ def run(config=None, encoder=None):
 
     # step 5: model stage
     enc, model_info = encoder if encoder is not None else make_encoder(C)
+    model_info["sanity_check"] = sanity_check(enc)
     man = _manifest(C, model_info, norm_src, out)
     cand, score_pairs = model_stage(Q, R, enc, C)
 
@@ -384,7 +413,13 @@ def run(config=None, encoder=None):
     cand["exact_multi_vrid"] = cand.exact_flag & (cand.gvkey.map(ex_vrids_per_firm).fillna(0) > 1)
     cand["years_gap_flag"] = cand.comp_last_fyear_any.lt(cand.vr_year_last - 1)   # firm left Compustat earlier
     flagged = cand.short_flag | cand.generic_flag
-    cand["auto_accept_exact"] = cand.exact_flag & ~flagged & ~cand.exact_conflict
+    # several employers with the firm's exact name: accept only one holding 90% or more of their workers
+    exw = cand[cand.exact_flag].drop_duplicates(["gvkey", "vrid"])
+    share = exw.vr_emp_max / exw.groupby("gvkey").vr_emp_max.transform("sum")
+    cand["exact_share"] = cand.set_index(["gvkey", "vrid"]).index.map(
+        dict(zip(zip(exw.gvkey, exw.vrid), share))).astype(float)
+    cand["auto_accept_exact"] = (cand.exact_flag & ~flagged & ~cand.exact_conflict
+                                 & (~cand.exact_multi_vrid | (cand.exact_share >= 0.90)))
     cand["auto_accept_model"] = (cand["rank"].eq(1) & (cand.cosine_score >= C["CUTOFF"]) & ~cand.near_tie_flag
                                  & ~flagged & ~cand.exact_flag)
     cand["auto_accept"] = cand.auto_accept_exact | cand.auto_accept_model
@@ -469,7 +504,8 @@ def _report(C, man, firm_source, n_firms, Q, R, ex, cand, firms, m04, review, re
         ("VRscores employers (step 2)", R.vrid.nunique(), f"any year {C['VR_YEARS'][0]}-{C['VR_YEARS'][1]}"),
         ("Exact stage: firms with an identical cleaned name", ex.gvkey.nunique(), ""),
         ("  exact pairs", len(ex), ""),
-        ("  firms whose exact name fits several employers", int((ex.groupby("gvkey").vrid.nunique() > 1).sum()), ""),
+        ("  firms whose exact name fits several employers", int((ex.groupby("gvkey").vrid.nunique() > 1).sum()),
+         "accepted only when one employer holds 90%+ of their workers; else review"),
         ("  employers whose exact name fits several firms", int((ex.groupby("vrid").gvkey.nunique() > 1).sum()), ""),
         ("Model stage: candidate pairs (top %d per firm)" % C["K"], int(cand.in_top_k.sum()), ""),
         ("Automatic accept (provisional, before review): firms", acc.gvkey.nunique(), ""),
@@ -483,7 +519,8 @@ def _report(C, man, firm_source, n_firms, Q, R, ex, cand, firms, m04, review, re
     ], columns=["measure", "value", "note"])
     bands = (firms.groupby("group").agg(firms=("top_score", "size"), median_top_score=("top_score", "median"))
              .reindex(["exact"] + [b[2] for b in BANDS]))
-    hist = pd.cut(firms.top_score, np.arange(0.3, 1.0001, 0.05)).value_counts().sort_index()
+    edges = [-1.0] + [round(x, 2) for x in np.arange(0.30, 1.0, 0.05)] + [1.0001]   # top bin includes 1.0
+    hist = pd.cut(firms.top_score, edges).value_counts().sort_index()
     hist = hist.rename_axis("top score of the firm").reset_index(name="firms")
     hist["top score of the firm"] = hist["top score of the firm"].astype(str)
     show = ["gvkey", "gvkey_name", "n_names", "vrid", "company_name", "cosine_score", "gap_to_next", "exact_flag",

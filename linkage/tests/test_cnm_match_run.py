@@ -27,7 +27,8 @@ dipi = pd.DataFrame([{"gvkey": g, "companyName": ("MICROSTRATEGY INC" if g == "0
 dipi.to_csv(tmp / "dipi.csv", index=False)
 EMP = [("v_apple", "Apple Inc.", 30000), ("v_msft", "Microsoft Corp.", 40000), ("v_mstr", "MicroStrategy", 900),
        ("v_boa", "BankAmerica Corporation", 800), ("v_zeta", "Zeta Biotech", 300), ("v_amer", "American", 400),
-       ("v_air", "Air Express International", 200), ("v_bakery", "Sunrise Bakery LLC", 50)]
+       ("v_air", "Air Express International", 200), ("v_bakery", "Sunrise Bakery LLC", 50),
+       ("v_apple_small", "Apple", 20), ("v_zeta2", "Zeta Biotech Inc", 300)]   # second employers with the same name
 pd.DataFrame([{"vrid": v, "year": y, "company_name": n, "employee_count": w, "dem_workers_raw": 1}
               for v, n, w in EMP for y in range(2012, 2025)]).to_parquet(tmp / "vr.parquet", index=False)
 pd.DataFrame([{"gvkey": "1690", "vrid": "v_apple", "tier": "high"},
@@ -63,7 +64,9 @@ res = cmr.run({"COMP": tmp / "comp.csv", "DIPI": tmp / "dipi.csv", "VR": tmp / "
               encoder=(trigram, {"model": "trigram stand-in"}))
 cand, firms = res["candidates"], res["firms"]
 acc = cand[cand.auto_accept]
-check("Apple accepted through the exact stage", acc[(acc.gvkey == "001690")].vrid.tolist() == ["v_apple"])
+check("Apple accepted: one of its two same-name employers holds 90%+ of the workers",
+      acc[(acc.gvkey == "001690")].vrid.tolist() == ["v_apple"])
+check("Zeta not accepted: its name fits two employers of equal size", not acc.gvkey.eq("055555").any())
 check("MicroStrategy found through the old DIPI name",
       cand[(cand.gvkey == "024800") & cand.exact_flag].vrid.tolist() == ["v_mstr"])
 check("BankAmerica -OLD matched after the label is removed",
@@ -73,14 +76,20 @@ check("a cut-off name is flagged", bool(cand.loc[cand.gvkey == "077777", "trunc_
 check("every firm has exactly one group", firms.group.notna().all() and len(firms) == len(FIRMS))
 check("module 04 pairs are marked", bool(cand.loc[(cand.gvkey == "001690") & (cand.vrid == "v_apple"), "m04_flag"].all()))
 out = tmp / "out"
-for f in ("cnm_run_report_v1.xlsx", "cnm_review_sample_v1.xlsx", "cnm_review_key_v1.csv", "cnm_candidates_v1.parquet",
-          "cnm_run_manifest_v1.json", "cnm_query_names_v1.parquet", "cnm_ref_names_v1.parquet"):
+for f in ("cnm_run_report_v2.xlsx", "cnm_review_sample_v2.xlsx", "cnm_review_key_v2.csv", "cnm_candidates_v2.parquet",
+          "cnm_run_manifest_v2.json", "cnm_query_names_v2.parquet", "cnm_ref_names_v2.parquet"):
     check(f"{f} written", (out / f).exists())
-book = pd.ExcelFile(out / "cnm_run_report_v1.xlsx")
+book = pd.ExcelFile(out / "cnm_run_report_v2.xlsx")
 check("report has its sheets", {"Funnel", "Bands", "Top candidate per firm", "Module 04 comparison"} <= set(book.sheet_names))
-pairs = pd.read_excel(out / "cnm_review_sample_v1.xlsx", sheet_name="Pairs")
+pairs = pd.read_excel(out / "cnm_review_sample_v2.xlsx", sheet_name="Pairs")
 check("review sheet is blind (no score, rank or group)", not {"cosine_score", "rank", "stratum"} & set(pairs.columns))
 check("no political column anywhere in the candidates", not any("dem" in c or "rep_" in c for c in cand.columns))
+try:
+    cmr.sanity_check(lambda names: np.ones((len(names), 8), dtype=np.float32))   # a model that cannot tell names apart
+    check("a collapsed model stops the run", False)
+except RuntimeError:
+    check("a collapsed model stops the run", True)
+check("report written under the new tag", (out / "cnm_run_report_v2.xlsx").exists())
 shutil.rmtree(tmp, ignore_errors=True)
 print(f"\n{sum(checks)}/{len(checks)} checks passed")
 sys.exit(0 if all(checks) else 1)
