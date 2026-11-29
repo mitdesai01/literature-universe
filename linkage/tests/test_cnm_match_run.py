@@ -1,0 +1,86 @@
+# -*- coding: utf-8 -*-
+"""Code-path test for cnm_match_run on small made-up files (fixtures only, never results).
+
+Usage: python test_cnm_match_run.py <folder with cnm_match_run.py and polisy_triangulate.py>
+Uses a character-trigram stand-in for the model, so nothing is downloaded."""
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
+import cnm_match_run as cmr  # noqa: E402
+
+tmp = Path(tempfile.mkdtemp(prefix="cnm_run_test_"))
+FIRMS = [("001690", "APPLE INC", 110), ("012141", "MICROSOFT CORP", 118), ("024800", "STRATEGY INC", 2.0),
+         ("009999", "BANKAMERICA CORP-OLD", 50), ("055555", "ZETA BIOTECH INC", 2.5),
+         ("066666", "AMERICAN", 3.0), ("077777", "AIR EXPRESS INTERNATIONAL CP", 5.0)]
+comp = pd.DataFrame([{"gvkey": g, "fyear": y, "conm": n, "emp": e, "indfmt": "INDL", "state": "CA", "naics": "5112"}
+                     for g, n, e in FIRMS for y in range(2010, 2023)])
+comp.loc[(comp.gvkey == "009999") & (comp.fyear > 2014), "indfmt"] = "FS"      # leaves the INDL file after 2014
+comp.to_csv(tmp / "comp.csv", index=False)
+dipi = pd.DataFrame([{"gvkey": g, "companyName": ("MICROSTRATEGY INC" if g == "024800" else n), "year": y}
+                     for g, n, _ in FIRMS for y in range(2012, 2022)])
+dipi.to_csv(tmp / "dipi.csv", index=False)
+EMP = [("v_apple", "Apple Inc.", 30000), ("v_msft", "Microsoft Corp.", 40000), ("v_mstr", "MicroStrategy", 900),
+       ("v_boa", "BankAmerica Corporation", 800), ("v_zeta", "Zeta Biotech", 300), ("v_amer", "American", 400),
+       ("v_air", "Air Express International", 200), ("v_bakery", "Sunrise Bakery LLC", 50)]
+pd.DataFrame([{"vrid": v, "year": y, "company_name": n, "employee_count": w, "dem_workers_raw": 1}
+              for v, n, w in EMP for y in range(2012, 2025)]).to_parquet(tmp / "vr.parquet", index=False)
+pd.DataFrame([{"gvkey": "1690", "vrid": "v_apple", "tier": "high"},
+              {"gvkey": "55555", "vrid": "v_zeta", "tier": "medium"}]).to_csv(tmp / "m04.csv", index=False)
+
+
+def trigram(names):
+    out = np.zeros((len(names), 512), dtype=np.float32)
+    for i, n in enumerate(names):
+        s = " " + " ".join(w for w in n.lower().replace(".", "").split() if w not in {"inc", "corp", "corporation"}) + " "
+        for j in range(len(s) - 2):
+            out[i, hash(s[j:j + 3]) % 512] += 1
+    return out
+
+
+checks = []
+
+
+def check(label, ok):
+    checks.append(bool(ok))
+    print(("PASS " if ok else "FAIL ") + label)
+
+
+check("tags are removed with or without a space", cmr.strip_tags("BANKAMERICA CORP-OLD") == "BANKAMERICA CORP"
+      and cmr.strip_tags("ALPHARMA INC  -CL A") == "ALPHARMA INC" and cmr.strip_tags("MARZETTI CO (THE)") == "MARZETTI CO")
+check("hyphenated names are kept", cmr.strip_tags("COCA-COLA CO") == "COCA-COLA CO")
+check("d/b/a names are split", cmr.split_dba("Acme Holdings d/b/a Widget World") == ["Acme Holdings", "Widget World"])
+
+res = cmr.run({"COMP": tmp / "comp.csv", "DIPI": tmp / "dipi.csv", "VR": tmp / "vr.parquet", "PANEL": tmp / "none",
+               "M04": tmp / "m04.csv", "OUT": tmp / "out", "K": 3, "RECALL_FIRMS": 3,
+               "SAMPLE": {"exact": 2, ">=0.95": 2, "0.90-0.95": 2, "0.85-0.90": 2, "0.80-0.85": 2, "0.75-0.80": 2,
+                          "<0.75": 2}},
+              encoder=(trigram, {"model": "trigram stand-in"}))
+cand, firms = res["candidates"], res["firms"]
+acc = cand[cand.auto_accept]
+check("Apple accepted through the exact stage", acc[(acc.gvkey == "001690")].vrid.tolist() == ["v_apple"])
+check("MicroStrategy found through the old DIPI name",
+      cand[(cand.gvkey == "024800") & cand.exact_flag].vrid.tolist() == ["v_mstr"])
+check("BankAmerica -OLD matched after the label is removed",
+      cand[(cand.gvkey == "009999") & cand["rank"].eq(1)].vrid.tolist() == ["v_boa"])
+check("a generic name is never accepted automatically", not acc.gvkey.eq("066666").any())
+check("a cut-off name is flagged", bool(cand.loc[cand.gvkey == "077777", "trunc_flag"].all()))
+check("every firm has exactly one group", firms.group.notna().all() and len(firms) == len(FIRMS))
+check("module 04 pairs are marked", bool(cand.loc[(cand.gvkey == "001690") & (cand.vrid == "v_apple"), "m04_flag"].all()))
+out = tmp / "out"
+for f in ("cnm_run_report_v1.xlsx", "cnm_review_sample_v1.xlsx", "cnm_review_key_v1.csv", "cnm_candidates_v1.parquet",
+          "cnm_run_manifest_v1.json", "cnm_query_names_v1.parquet", "cnm_ref_names_v1.parquet"):
+    check(f"{f} written", (out / f).exists())
+book = pd.ExcelFile(out / "cnm_run_report_v1.xlsx")
+check("report has its sheets", {"Funnel", "Bands", "Top candidate per firm", "Module 04 comparison"} <= set(book.sheet_names))
+pairs = pd.read_excel(out / "cnm_review_sample_v1.xlsx", sheet_name="Pairs")
+check("review sheet is blind (no score, rank or group)", not {"cosine_score", "rank", "stratum"} & set(pairs.columns))
+check("no political column anywhere in the candidates", not any("dem" in c or "rep_" in c for c in cand.columns))
+shutil.rmtree(tmp, ignore_errors=True)
+print(f"\n{sum(checks)}/{len(checks)} checks passed")
+sys.exit(0 if all(checks) else 1)

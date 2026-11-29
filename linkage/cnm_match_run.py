@@ -1,0 +1,513 @@
+# -*- coding: utf-8 -*-
+"""cnm_match_run: the Paper-1 name match, VRscores employers to Compustat firms, run end to end (steps 0-7 of the
+name matching strategy), ending in one report workbook to share.
+
+What it does
+  0  records the package, model and input files (manifest)
+  1  Paper-1 firms with a fiscal year in 2012-2021, with every name they have (Compustat conm and DIPI companyName)
+  2  VRscores employers with any year in 2012-2022
+  3  two forms of every name: one for the model, one for exact matching; flags short, generic and cut-off names
+  4  exact stage: identical names after cleaning
+  5  model stage: every firm name against every employer name; the 10 closest employers per firm
+  6  hints for reviewers (size, state, industry, years); size never decides anything
+  7  the blind review sample (stratified by score band) and the recall sample (150 random firms)
+  report: cnm_run_report_<tag>.xlsx, the file to share. It holds counts, score bands, the top candidate of every firm,
+          examples per band and the comparison with module 04. No party, donation or DIPI ideology data are read.
+
+How to run (Colab, GPU runtime: Runtime > Change runtime type > GPU)
+  %pip install -q "git+https://github.com/easonanalytica/company_name_matcher@2ec1fdace79e17e4dd1df090d60b394f96588bf2"
+  import sys; sys.path.insert(0, "/content/drive/MyDrive/POLISY")
+  import cnm_match_run as cmr
+  cmr.CONFIG.update(COMP=..., DIPI=..., VR=...)      # only if your paths differ from the defaults
+  res = cmr.run()
+
+The automatic-accept rule below is the one written in the strategy (0.85, near tie 0.02). Nothing is final until the
+hand review: the crosswalk is written later, from the review decisions.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import time
+import unicodedata
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+__version__ = "1.0 (2026-11-29)"
+
+BASE = Path(os.environ.get("POLISY_BASE", "/content/drive/MyDrive/POLISY"))
+CONFIG = {
+    "COMP": BASE / "polisy_da/data/raw/Compustat_Final.csv",
+    "DIPI": BASE / "data/Organizational Leadership File.csv",
+    "VR": BASE / "polisy_da/data/canonical/vr_employer.parquet",
+    "PANEL": BASE / "polisy_da/data/panels/paper1_analytical.parquet",   # optional: the Paper-1 analytical sample
+    "M04": BASE / "polisy_da/data/keys/cw_vrid_gvkey.csv",               # optional: module 04's name match
+    "OUT": BASE / "polisy_da/data/keys/cnm",
+    "TAG": "v1",
+    "FIRM_YEARS": (2012, 2021),
+    "VR_YEARS": (2012, 2022),
+    "MODEL": "easonanalytica/cnm-multilingual-small-v2",
+    "PACKAGE_COMMIT": "2ec1fdace79e17e4dd1df090d60b394f96588bf2",
+    "K": 10,                 # candidates kept per firm
+    "CUTOFF": 0.85,          # automatic accept: top candidate at or above this score ...
+    "NEAR_TIE": 0.02,        # ... and the second candidate at least this much lower
+    "TRUNC_LEN": 28,         # Compustat names this long or longer may be cut off
+    "BATCH": 64,             # firm names scored per block
+    "SEED": 20261129,
+    # review sample: pairs per group (planned maximum; a smaller group is reviewed in full)
+    "SAMPLE": {"exact": 50, ">=0.95": 60, "0.90-0.95": 80, "0.85-0.90": 100, "0.80-0.85": 100,
+               "0.75-0.80": 60, "<0.75": 60},
+    "RECALL_FIRMS": 150,
+}
+BANDS = [(0.95, 9, ">=0.95"), (0.90, 0.95, "0.90-0.95"), (0.85, 0.90, "0.85-0.90"), (0.80, 0.85, "0.80-0.85"),
+         (0.75, 0.80, "0.75-0.80"), (-9, 0.75, "<0.75")]
+GENERIC = {"american", "national", "united", "first", "general", "global", "international", "group", "holdings",
+           "bank", "capital", "energy", "systems", "solutions"}
+# Compustat labels at the end of a name, with or without a space before the hyphen, or in brackets
+TAGS = re.compile(r"\s*(?:-\s*(?:cl\s*[a-z]|class\s*[a-z]|old|redh|adr|spon\s*adr|lp|new|pre\s*amend|pro\s*forma)"
+                  r"|\((?:old|new|the)\))\s*$", re.I)
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+# ----------------------------------------------------------------------------------------------- names
+def _norm_fn():
+    """polisy_core.norm_name (module 04's cleaning) when available, else polisy_triangulate's copy of it."""
+    try:
+        import polisy_core as pc
+        return pc.norm_name, "polisy_core.norm_name"
+    except Exception:  # noqa: BLE001
+        import polisy_triangulate as tri
+        return tri._norm_name_fallback, "polisy_triangulate copy of norm_name"
+
+
+def strip_tags(s):
+    s = str(s)
+    prev = None
+    while prev != s:                      # "SMITHFIELD FOODS INC -OLD -CL A" -> both labels go
+        prev, s = s, TAGS.sub("", s).strip()
+    return s
+
+
+def embed_form(s):
+    """The form the model sees: Unicode-normalized, lowercase, labels and a leading 'the' removed, legal endings kept."""
+    s = unicodedata.normalize("NFKC", str(s)).strip().lower()
+    s = re.sub(r"\s+", " ", s)
+    s = strip_tags(s)
+    return re.sub(r"^the\s+", "", s).strip()
+
+
+def split_dba(name):
+    """'A d/b/a B' -> ['A', 'B']; other names unchanged."""
+    parts = re.split(r"\s+(?:d/b/a|dba|d\.b\.a\.)\s+", str(name), flags=re.I)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def add_forms(df, col, norm):
+    df = df.copy()
+    df["name_embed"] = df[col].map(embed_form)
+    df["name_norm"] = df[col].map(lambda x: norm(strip_tags(x)) if isinstance(x, str) else "")
+    df["short_flag"] = df.name_norm.str.len() <= 3
+    # the whole name is one common word (checked before norm_name, which abbreviates "american" to "amer")
+    legal = {"inc", "corp", "corporation", "co", "company", "llc", "ltd", "limited", "plc", "lp", "the"}
+    words = df[col].map(lambda x: [w for w in re.sub(r"[^a-z0-9 ]", " ", strip_tags(str(x)).lower()).split()
+                                   if w not in legal])
+    df["generic_flag"] = words.map(lambda w: len(w) == 1 and w[0] in GENERIC)
+    return df
+
+
+# ----------------------------------------------------------------------------------------------- steps 0-2
+def _sha256(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def _manifest(C, model_info, norm_src, out):
+    files = {k: str(C[k]) for k in ("COMP", "DIPI", "VR", "PANEL", "M04")}
+    fp = {}
+    for k, p in files.items():
+        p = Path(p)
+        fp[k] = {"path": str(p), "exists": p.exists(),
+                 "bytes": p.stat().st_size if p.exists() else None,
+                 "sha256": _sha256(p) if p.exists() else None}
+    try:
+        freeze = subprocess.run(["pip", "freeze"], capture_output=True, text=True, timeout=120).stdout
+    except Exception:  # noqa: BLE001
+        freeze = ""
+    m = {"script": __version__, "tag": C["TAG"], "run_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+         "settings": {k: (list(v) if isinstance(v, tuple) else v) for k, v in C.items()
+                      if k not in ("COMP", "DIPI", "VR", "PANEL", "M04", "OUT")},
+         "model": model_info, "name_cleaning": norm_src, "inputs": fp, "pip_freeze": freeze}
+    (out / f"cnm_run_manifest_{C['TAG']}.json").write_text(json.dumps(m, indent=2, default=str))
+    return m
+
+
+def firm_list(C, norm):
+    y0, y1 = C["FIRM_YEARS"]
+    comp = pd.read_csv(C["COMP"], dtype={"gvkey": str}, low_memory=False)
+    comp.columns = [c.lower() for c in comp.columns]
+    if "indfmt" in comp.columns:
+        comp = comp[comp.indfmt.eq("INDL")]
+    comp["gvkey"] = comp.gvkey.str.zfill(6)
+    comp["fyear"] = pd.to_numeric(comp.fyear, errors="coerce")
+    win = comp[comp.fyear.between(y0, y1)]
+    dipi = pd.read_csv(C["DIPI"], usecols=["gvkey", "companyName", "year"], dtype={"gvkey": str})
+    dipi["gvkey"] = dipi.gvkey.str.zfill(6)
+    panel = Path(C["PANEL"])
+    if panel.exists():
+        p = pd.read_parquet(panel)
+        p.columns = [c.lower() for c in p.columns]
+        ycol = "fyear" if "fyear" in p.columns else "year"
+        gv = set(p.loc[pd.to_numeric(p[ycol], errors="coerce").between(y0, y1), "gvkey"].astype(str).str.zfill(6))
+        source = f"Paper-1 analytical sample ({panel.name}), fiscal years {y0}-{y1}"
+    else:
+        gv = set(win.gvkey) & set(dipi.loc[dipi.year.between(y0, y1), "gvkey"])
+        source = (f"FALLBACK: firms in both DIPI and Compustat in {y0}-{y1} (no Paper-1 panel file found; this is "
+                  f"wider than the analytical sample)")
+    log(f"step 1 firm list: {len(gv):,} firms; {source}")
+    names = [win[win.gvkey.isin(gv)][["gvkey", "conm"]].drop_duplicates()
+             .rename(columns={"conm": "name_raw"}).assign(name_source="compustat_conm"),
+             dipi[dipi.gvkey.isin(gv)][["gvkey", "companyName"]].drop_duplicates()
+             .rename(columns={"companyName": "name_raw"}).assign(name_source="dipi_companyName")]
+    Q = pd.concat(names).dropna()
+    Q = Q.assign(name_raw=Q.name_raw.map(split_dba)).explode("name_raw").drop_duplicates(["gvkey", "name_raw"])
+    Q["trunc_flag"] = Q.name_raw.str.len() >= C["TRUNC_LEN"]
+    Q = add_forms(Q, "name_raw", norm)
+    Q = Q[Q.name_embed != ""].reset_index(drop=True)
+    ctx_cols = [c for c in ("tic", "city", "state", "naics", "weburl") if c in win.columns]
+    win = win.assign(emp=pd.to_numeric(win["emp"], errors="coerce") if "emp" in win.columns else np.nan)
+    ctx = (win[win.gvkey.isin(gv)].sort_values("fyear").groupby("gvkey")
+           .agg(**{c: (c, "last") for c in ctx_cols}, comp_first_fyear=("fyear", "min"),
+                comp_last_fyear=("fyear", "max"), comp_emp_median=("emp", "median")))
+    gone = comp.groupby("gvkey").fyear.max()
+    ctx["comp_last_fyear_any"] = ctx.index.map(gone)
+    return Q, ctx, source, len(gv)
+
+
+def employer_list(C, norm):
+    y0, y1 = C["VR_YEARS"]
+    v = pd.read_parquet(C["VR"], columns=["vrid", "year", "company_name", "employee_count"])   # no party columns
+    v = v[v.year.between(y0, y1)]
+    R = (v.groupby(["vrid", "company_name"])
+         .agg(vr_year_first=("year", "min"), vr_year_last=("year", "max"), vr_n_years=("year", "nunique"),
+              vr_emp_median=("employee_count", "median"), vr_emp_max=("employee_count", "max")).reset_index())
+    log(f"step 2 employer list: {R.vrid.nunique():,} VRscores employers with a year in {y0}-{y1}; "
+        f"{int(R.vrid.duplicated().sum()):,} employers have more than one name")
+    R = add_forms(R, "company_name", norm)
+    return R[R.name_embed != ""].reset_index(drop=True)
+
+
+# ----------------------------------------------------------------------------------------------- step 5
+def make_encoder(C):
+    from company_name_matcher import CompanyNameMatcher
+    info = {"model": C["MODEL"], "package_commit": C["PACKAGE_COMMIT"]}
+    try:
+        from huggingface_hub import HfApi
+        info["model_revision"] = HfApi().model_info(C["MODEL"]).sha
+    except Exception as e:  # noqa: BLE001
+        info["model_revision"] = f"not recorded ({type(e).__name__})"
+    m = CompanyNameMatcher(C["MODEL"], preprocess_fn=lambda n: "$" + n.strip(), use_cache=False)
+    try:
+        import torch
+        info["device"] = "cuda" if torch.cuda.is_available() else "cpu"
+    except ImportError:
+        info["device"] = "?"
+
+    def enc(names, bs=4096):
+        out = [np.asarray(m.get_embeddings(names[i:i + bs]), dtype=np.float32) for i in range(0, len(names), bs)]
+        return np.vstack(out) if out else np.zeros((0, 384), dtype=np.float32)
+    enc.self_check = lambda a, b: float(m.compare_companies(a, b))
+    return enc, info
+
+
+def _unit(x):
+    n = np.linalg.norm(x, axis=1, keepdims=True)
+    return x / np.where(n > 0, n, 1.0)
+
+
+def model_stage(Q, R, enc, C):
+    t0 = time.time()
+    uq = pd.Series(Q.name_embed.unique())
+    ur = pd.Series(R.name_embed.unique())
+    log(f"step 5 embedding {len(uq):,} firm names and {len(ur):,} employer names (a GPU makes this minutes)")
+    EQ, ER = _unit(enc(uq.tolist())), _unit(enc(ur.tolist()))
+    log(f"  embedded in {time.time() - t0:.0f}s")
+    qpos = pd.Series(np.arange(len(uq)), index=uq.values)
+    rows = []
+    top = min(50, len(ur))
+    for s in range(0, len(EQ), C["BATCH"]):
+        S = EQ[s:s + C["BATCH"]] @ ER.T
+        idx = np.argpartition(-S, top - 1, axis=1)[:, :top]
+        for i in range(idx.shape[0]):
+            for j in idx[i]:
+                rows.append((s + i, int(j), float(S[i, j])))
+    C_ = pd.DataFrame(rows, columns=["qe", "re", "cosine_score"])
+    C_["name_embed_q"] = uq.values[C_.qe]
+    C_["name_embed_r"] = ur.values[C_.re]
+    q_rows = Q[["gvkey", "name_raw", "name_source", "name_embed"]].rename(columns={"name_embed": "name_embed_q"})
+    C_ = C_.merge(q_rows, on="name_embed_q")
+    r_rows = R[["vrid", "company_name", "name_embed"]].rename(columns={"name_embed": "name_embed_r"})
+    C_ = C_.merge(r_rows, on="name_embed_r")
+    C_ = (C_.sort_values(["gvkey", "vrid", "cosine_score"], ascending=[True, True, False])
+          .drop_duplicates(["gvkey", "vrid"])
+          .sort_values(["gvkey", "cosine_score", "vrid"], ascending=[True, False, True]))
+    C_["rank"] = C_.groupby("gvkey").cumcount() + 1
+    C_ = C_[C_["rank"] <= C["K"]].copy()
+    C_["gap_to_next"] = C_.cosine_score - C_.groupby("gvkey").cosine_score.shift(-1)
+    log(f"  {len(C_):,} candidate pairs for {C_.gvkey.nunique():,} firms in {time.time() - t0:.0f}s")
+
+    def score_pairs(pairs):
+        """Scores for given (gvkey, vrid) pairs: best over the firm's names."""
+        if pairs.empty:
+            return pairs.assign(cosine_score=np.nan)
+        x = pairs.merge(q_rows[["gvkey", "name_embed_q"]], on="gvkey").merge(r_rows[["vrid", "name_embed_r"]], on="vrid")
+        rp = pd.Series(np.arange(len(ur)), index=ur.values)
+        x["cosine_score"] = np.einsum("ij,ij->i", EQ[qpos[x.name_embed_q].values], ER[rp[x.name_embed_r].values])
+        return x.groupby(["gvkey", "vrid"], as_index=False).cosine_score.max()
+
+    # self-check against the library's own function
+    if hasattr(enc, "self_check") and len(C_):
+        chk = C_[C_["rank"] == 1].sample(min(50, C_.gvkey.nunique()), random_state=1)
+        diff = max(abs(enc.self_check(r.name_embed_q, r.name_embed_r) - r.cosine_score) for r in chk.itertuples())
+        log(f"  self-check on {len(chk)} pairs: largest difference from compare_companies {diff:.2e}")
+        if diff > 1e-3:
+            raise RuntimeError("scores differ from the library's compare_companies: stop and check the model version")
+    return C_, score_pairs
+
+
+# ----------------------------------------------------------------------------------------------- the run
+def run(config=None, encoder=None):
+    C = dict(CONFIG)
+    C.update(config or {})
+    out = Path(C["OUT"])
+    out.mkdir(parents=True, exist_ok=True)
+    tag = C["TAG"]
+    norm, norm_src = _norm_fn()
+    t0 = time.time()
+
+    Q, ctx, firm_source, n_firms = firm_list(C, norm)
+    R = employer_list(C, norm)
+    Q.to_parquet(out / f"cnm_query_names_{tag}.parquet", index=False)
+    R.to_parquet(out / f"cnm_ref_names_{tag}.parquet", index=False)
+
+    # step 4: exact stage
+    ex = Q[Q.name_norm != ""].merge(R[["vrid", "name_norm"]], on="name_norm")[["gvkey", "vrid"]].drop_duplicates()
+    ex_firms_per_vrid = ex.groupby("vrid").gvkey.nunique()
+    ex_vrids_per_firm = ex.groupby("gvkey").vrid.nunique()
+    log(f"step 4 exact stage: {len(ex):,} pairs, {ex.gvkey.nunique():,} firms, {ex.vrid.nunique():,} employers")
+
+    # step 5: model stage
+    enc, model_info = encoder if encoder is not None else make_encoder(C)
+    man = _manifest(C, model_info, norm_src, out)
+    cand, score_pairs = model_stage(Q, R, enc, C)
+
+    m04 = None
+    if Path(C["M04"]).exists():
+        m04 = pd.read_csv(C["M04"], dtype={"gvkey": str, "vrid": str}, low_memory=False)
+        m04["gvkey"] = m04.gvkey.str.replace(r"\.0+$", "", regex=True).str.zfill(6)
+        m04 = m04[m04.gvkey.isin(set(Q.gvkey))][["gvkey", "vrid", "tier"]].drop_duplicates(["gvkey", "vrid"])
+    extra = pd.concat([ex] + ([m04[["gvkey", "vrid"]]] if m04 is not None else [])).drop_duplicates()
+    extra = extra.merge(cand[["gvkey", "vrid"]], how="left", indicator=True)
+    extra = extra[extra["_merge"] == "left_only"][["gvkey", "vrid"]]
+    if len(extra):
+        add = score_pairs(extra).assign(rank=np.nan, gap_to_next=np.nan)
+        add = add.merge(Q.drop_duplicates("gvkey")[["gvkey", "name_raw", "name_source"]], on="gvkey") \
+                 .merge(R.drop_duplicates("vrid")[["vrid", "company_name"]], on="vrid")
+        cand = pd.concat([cand, add], ignore_index=True)
+    cand["in_top_k"] = cand["rank"].notna()
+
+    # step 6: flags and hints
+    cand = cand.merge(ex.assign(exact_flag=True), on=["gvkey", "vrid"], how="left")
+    cand["exact_flag"] = cand.exact_flag.eq(True)
+    if m04 is not None:
+        cand = cand.merge(m04.rename(columns={"tier": "m04_tier"}), on=["gvkey", "vrid"], how="left")
+    else:
+        cand["m04_tier"] = np.nan
+    cand["m04_flag"] = cand.m04_tier.notna()
+    qf = Q.groupby("gvkey").agg(gvkey_name=("name_raw", "first"), short_flag=("short_flag", "all"),
+                                generic_flag=("generic_flag", "all"), trunc_flag=("trunc_flag", "any"),
+                                n_names=("name_raw", "nunique"))
+    cand = cand.merge(qf, on="gvkey", how="left").merge(ctx, left_on="gvkey", right_index=True, how="left")
+    rf = R.drop_duplicates("vrid").set_index("vrid")[["vr_year_first", "vr_year_last", "vr_n_years",
+                                                      "vr_emp_median", "vr_emp_max"]]
+    cand = cand.merge(rf, left_on="vrid", right_index=True, how="left")
+    cand["size_ratio"] = cand.vr_emp_median / (cand.comp_emp_median * 1000)
+    cand["size_flag"] = ~cand.size_ratio.between(0.002, 1.5)
+    cand["near_tie_flag"] = cand["rank"].eq(1) & (cand.gap_to_next < C["NEAR_TIE"])
+    cand["exact_conflict"] = cand.exact_flag & (cand.vrid.map(ex_firms_per_vrid).fillna(0) > 1)
+    cand["exact_multi_vrid"] = cand.exact_flag & (cand.gvkey.map(ex_vrids_per_firm).fillna(0) > 1)
+    cand["years_gap_flag"] = cand.comp_last_fyear_any.lt(cand.vr_year_last - 1)   # firm left Compustat earlier
+    flagged = cand.short_flag | cand.generic_flag
+    cand["auto_accept_exact"] = cand.exact_flag & ~flagged & ~cand.exact_conflict
+    cand["auto_accept_model"] = (cand["rank"].eq(1) & (cand.cosine_score >= C["CUTOFF"]) & ~cand.near_tie_flag
+                                 & ~flagged & ~cand.exact_flag)
+    cand["auto_accept"] = cand.auto_accept_exact | cand.auto_accept_model
+    cand["cosine_score"] = cand.cosine_score.round(4)
+    cand["gap_to_next"] = cand.gap_to_next.round(4)
+    cand = cand.drop(columns=[c for c in ("qe", "re", "name_embed_q", "name_embed_r") if c in cand.columns])
+    cand.to_parquet(out / f"cnm_candidates_{tag}.parquet", index=False)
+
+    # firm-level view: each firm in one group (exact first, else the band of its top candidate)
+    top1 = cand[cand["rank"].eq(1)].set_index("gvkey")
+    firms = pd.DataFrame(index=sorted(set(Q.gvkey)))
+    firms["has_exact"] = firms.index.isin(set(ex.gvkey))
+    firms["top_score"] = top1.cosine_score.reindex(firms.index)
+    firms["group"] = np.where(firms.has_exact, "exact", pd.cut(firms.top_score, [b[0] for b in BANDS[::-1]] + [9],
+                                                                right=False, labels=[b[2] for b in BANDS[::-1]])
+                              .astype(str))
+
+    review, recall = _review_samples(cand, firms, C, out)
+    report = _report(C, man, firm_source, n_firms, Q, R, ex, cand, firms, m04, review, recall, out)
+    log(f"done in {time.time() - t0:.0f}s. Send this file: {report}")
+    return {"candidates": cand, "firms": firms, "report": report}
+
+
+# ----------------------------------------------------------------------------------------------- step 7
+HINTS = ["gvkey_name", "company_name", "state", "city", "naics", "weburl", "comp_first_fyear", "comp_last_fyear_any",
+         "comp_emp_median", "vr_year_first", "vr_year_last", "vr_emp_median"]
+
+
+def _review_samples(cand, firms, C, out):
+    rng = np.random.default_rng(C["SEED"])
+    picks = []
+    for grp, n in C["SAMPLE"].items():
+        g = firms.index[firms.group == grp]
+        take = g if len(g) <= n else rng.choice(g, n, replace=False)
+        sub = cand[cand.gvkey.isin(take)]
+        sub = sub[sub.exact_flag] if grp == "exact" else sub[sub["rank"].eq(1)]
+        sub = sub.drop_duplicates("gvkey")
+        picks.append(sub.assign(stratum=grp, stratum_firms=len(g)))
+    rev = pd.concat(picks, ignore_index=True)
+    rev = rev.sample(frac=1, random_state=C["SEED"]).reset_index(drop=True)
+    rev["review_id"] = [f"R{i + 1:04d}" for i in range(len(rev))]
+    cols = ["review_id"] + [h for h in HINTS if h in rev.columns]
+    sheet = rev[cols].assign(code="", note="")                     # blind: no score, rank or stratum
+    key = rev[["review_id", "gvkey", "vrid", "stratum", "stratum_firms", "cosine_score", "rank", "exact_flag"]]
+    # recall: random firms, all candidates in random order
+    n = min(C["RECALL_FIRMS"], len(firms))
+    rf = rng.choice(firms.index, n, replace=False)
+    rc = cand[cand.gvkey.isin(rf) & cand.in_top_k].sample(frac=1, random_state=C["SEED"])
+    rc = rc.sort_values("gvkey", kind="stable")
+    rsheet = rc[[h for h in HINTS if h in rc.columns] + ["gvkey", "vrid"]].assign(correct_vrid_for_this_firm="")
+    tag = C["TAG"]
+    path = out / f"cnm_review_sample_{tag}.xlsx"
+    if path.exists():
+        log(f"{path.name} exists and is kept (delete it to draw a new sample)")
+    else:
+        with pd.ExcelWriter(path) as x:
+            pd.DataFrame({"How to code": [
+                "Prepared for the Research Team", "",
+                "Sheet 'Pairs': is the VRscores employer the same firm as the Compustat company? code: 1 SAME, "
+                "2 VARIANT (older or newer name of the same firm), 3 PARENT_SUB, 4 UNRELATED, 5 CANNOT_TELL.",
+                "Sheet 'Recall': for each firm, mark the correct employer (1) among its candidates, or write "
+                "'no counterpart' after a keyword search of cnm_ref_names.",
+                "Decide from names and the hint columns only. Never use party, donation or DIPI ideology data."]}
+            ).to_excel(x, sheet_name="How to code", index=False)
+            sheet.to_excel(x, sheet_name="Pairs", index=False)
+            rsheet.to_excel(x, sheet_name="Recall", index=False)
+        key.to_csv(out / f"cnm_review_key_{tag}.csv", index=False)
+        log(f"step 7 review sample: {len(sheet):,} pairs and {n} recall firms in {path.name} (key kept separately)")
+    return key, rsheet
+
+
+# ----------------------------------------------------------------------------------------------- report
+def _report(C, man, firm_source, n_firms, Q, R, ex, cand, firms, m04, review, recall, out):
+    tag = C["TAG"]
+    acc = cand[cand.auto_accept]
+    funnel = pd.DataFrame([
+        ("Paper-1 firms (step 1)", n_firms, firm_source),
+        ("  firm names (Compustat + DIPI, after d/b/a split)", len(Q), ""),
+        ("  firms with more than one name", int((Q.groupby("gvkey").name_raw.nunique() > 1).sum()), ""),
+        ("  firms flagged short / generic / possibly cut off", f"{int(Q.groupby('gvkey').short_flag.all().sum())} / "
+         f"{int(Q.groupby('gvkey').generic_flag.all().sum())} / {int(Q.groupby('gvkey').trunc_flag.any().sum())}", ""),
+        ("VRscores employers (step 2)", R.vrid.nunique(), f"any year {C['VR_YEARS'][0]}-{C['VR_YEARS'][1]}"),
+        ("Exact stage: firms with an identical cleaned name", ex.gvkey.nunique(), ""),
+        ("  exact pairs", len(ex), ""),
+        ("  firms whose exact name fits several employers", int((ex.groupby("gvkey").vrid.nunique() > 1).sum()), ""),
+        ("  employers whose exact name fits several firms", int((ex.groupby("vrid").gvkey.nunique() > 1).sum()), ""),
+        ("Model stage: candidate pairs (top %d per firm)" % C["K"], int(cand.in_top_k.sum()), ""),
+        ("Automatic accept (provisional, before review): firms", acc.gvkey.nunique(), ""),
+        ("  through the exact stage", acc[acc.auto_accept_exact].gvkey.nunique(), ""),
+        ("  through the model (rank 1, score >= %.2f, no near tie)" % C["CUTOFF"],
+         acc[acc.auto_accept_model].gvkey.nunique(), ""),
+        ("Firms without any automatic accept", n_firms - acc.gvkey.nunique(), "go to review or stay unmatched"),
+        ("Automatic accepts with a size ratio outside 0.002-1.5", int(acc.size_flag.sum()), "information only"),
+        ("Automatic accepts where the firm left Compustat before the employer's last year",
+         int(acc.years_gap_flag.sum()), "acquired or delisted firms: check"),
+    ], columns=["measure", "value", "note"])
+    bands = (firms.groupby("group").agg(firms=("top_score", "size"), median_top_score=("top_score", "median"))
+             .reindex(["exact"] + [b[2] for b in BANDS]))
+    hist = pd.cut(firms.top_score, np.arange(0.3, 1.0001, 0.05)).value_counts().sort_index()
+    hist = hist.rename_axis("top score of the firm").reset_index(name="firms")
+    hist["top score of the firm"] = hist["top score of the firm"].astype(str)
+    show = ["gvkey", "gvkey_name", "n_names", "vrid", "company_name", "cosine_score", "gap_to_next", "exact_flag",
+            "m04_flag", "m04_tier", "auto_accept", "near_tie_flag", "short_flag", "generic_flag", "trunc_flag",
+            "size_ratio", "size_flag", "years_gap_flag", "state", "naics", "comp_emp_median", "vr_emp_median"]
+    show = [c for c in show if c in cand.columns]
+    top1 = cand[cand["rank"].eq(1)][show].merge(firms[["group"]], left_on="gvkey", right_index=True)
+    ex_rows = []
+    rng = np.random.default_rng(C["SEED"] + 1)
+    for grp in ["exact"] + [b[2] for b in BANDS]:
+        g = firms.index[firms.group == grp]
+        for gv in (g if len(g) <= 15 else rng.choice(g, 15, replace=False)):
+            x = cand[(cand.gvkey == gv) & cand["rank"].le(3)].sort_values("rank")
+            ex_rows.append(x[[c for c in ("gvkey", "gvkey_name", "rank", "company_name", "cosine_score", "exact_flag",
+                                          "size_ratio", "state") if c in x.columns]].assign(group=grp))
+    examples = pd.concat(ex_rows, ignore_index=True) if ex_rows else pd.DataFrame()
+    shared = (cand[cand["rank"].eq(1)].groupby("vrid").agg(firms=("gvkey", "nunique"),
+                                                           employer=("company_name", "first"),
+                                                           firm_names=("gvkey_name", lambda s: "; ".join(s.astype(str)[:6])))
+              .query("firms > 1").sort_values("firms", ascending=False).reset_index())
+    if m04 is not None and len(m04):
+        hi = m04[m04.tier.isin(["high", "medium"])]
+        mm = hi.merge(cand[["gvkey", "vrid", "rank", "cosine_score", "auto_accept"]], on=["gvkey", "vrid"], how="left")
+        comp04 = pd.DataFrame([
+            ("Module 04 high/medium pairs for Paper-1 firms", len(mm)),
+            ("  same employer is the model's top candidate", int(mm["rank"].eq(1).sum())),
+            ("  in the model's top %d but not first" % C["K"], int(mm["rank"].between(2, C["K"]).sum())),
+            ("  not in the top %d" % C["K"], int(mm["rank"].isna().sum())),
+            ("  accepted automatically by the new rule", int(mm.auto_accept.eq(True).sum())),
+            ("Firms accepted by the new rule that module 04 had not matched",
+             len(set(acc.gvkey) - set(m04.gvkey)))], columns=["measure", "value"])
+        disagree = mm[mm["rank"].ne(1)].merge(cand[cand["rank"].eq(1)][["gvkey", "company_name", "cosine_score"]]
+                                              .rename(columns={"company_name": "model_top_employer",
+                                                               "cosine_score": "model_top_score"}), on="gvkey",
+                                              how="left").head(300)
+    else:
+        comp04 = pd.DataFrame([("module 04 file not found", "")], columns=["measure", "value"])
+        disagree = pd.DataFrame()
+    strata = review.groupby("stratum").agg(sampled=("review_id", "size"), firms_in_group=("stratum_firms", "first"))
+    run_sheet = pd.DataFrame([(k, json.dumps(v, default=str) if isinstance(v, (dict, list)) else v)
+                              for k, v in man.items() if k != "pip_freeze"], columns=["item", "value"])
+    path = out / f"cnm_run_report_{tag}.xlsx"
+    with pd.ExcelWriter(path) as x:
+        pd.DataFrame({"About this report": [
+            "Prepared for the Research Team", "",
+            "Paper-1 name match, VRscores employers to Compustat firms (steps 0-7 of the name matching strategy).",
+            "Automatic accepts are provisional: the crosswalk is written only after the blind hand review.",
+            "Contains firm and employer names, scores, sizes and context only. No party, donation or DIPI ideology data.",
+            "Sheets: Funnel, Bands, Score histogram, Top candidate per firm, Examples by band, Shared employers, "
+            "Module 04 comparison, Module 04 disagreements, Review sample, Run."]}).to_excel(
+            x, sheet_name="About", index=False)
+        funnel.to_excel(x, sheet_name="Funnel", index=False)
+        bands.reset_index().to_excel(x, sheet_name="Bands", index=False)
+        hist.to_excel(x, sheet_name="Score histogram", index=False)
+        top1.to_excel(x, sheet_name="Top candidate per firm", index=False)
+        examples.to_excel(x, sheet_name="Examples by band", index=False)
+        shared.head(500).to_excel(x, sheet_name="Shared employers", index=False)
+        comp04.to_excel(x, sheet_name="Module 04 comparison", index=False)
+        disagree.to_excel(x, sheet_name="Module 04 disagreements", index=False)
+        strata.reset_index().to_excel(x, sheet_name="Review sample", index=False)
+        run_sheet.to_excel(x, sheet_name="Run", index=False)
+    print(funnel.to_string(index=False))
+    return path

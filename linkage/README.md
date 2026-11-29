@@ -14,6 +14,8 @@ No political variable is read while links are built.
 | `linkage_sensitivity.do` | Stata template: the thesis model once per link set |
 | `name_embed.py` | optional test of an embedding name matcher (the supervisor's `company_name_matcher`, or LinkTransformer) against the current name check; changes no link |
 | `tests/test_name_embed.py` | code-path test for `name_embed.py` with a stand-in model: `python tests/test_name_embed.py .` |
+| `cnm_match_run.py` | the Paper-1 name match with the Company Name Matcher, steps 0-7, ending in `cnm_run_report_v1.xlsx` |
+| `tests/test_cnm_match_run.py` | code-path test for `cnm_match_run.py` with a stand-in model: `python tests/test_cnm_match_run.py .` |
 | `tests/test_name_years.py` | code-path test for the multi-year name match: `python tests/test_name_years.py .` |
 | `tests/test_triangulate.py` | code-path test on small made-up files: `python tests/test_triangulate.py . --with-core <POLISY_DA folder>` |
 
