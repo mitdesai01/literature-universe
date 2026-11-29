@@ -78,14 +78,50 @@ def log(msg):
 
 
 # ----------------------------------------------------------------------------------------------- names
+# A copy of polisy_core.norm_name (module 04's cleaning, as copied in polisy_triangulate), so this script runs alone.
+_LEGAL_TAIL = {"inc", "incorporated", "corp", "corporation", "co", "company", "companies", "llc",
+               "ltd", "limited", "plc", "lp", "llp", "holdings", "holding", "group", "the", "and"}
+_ABBR = {"international": "intl", "technologies": "tech", "technology": "tech", "systems": "sys",
+         "services": "svcs", "communications": "comm", "manufacturing": "mfg",
+         "pharmaceuticals": "pharma", "laboratories": "labs", "industries": "inds",
+         "financial": "finl", "national": "natl", "american": "amer", "america": "amer",
+         "corporation": "corp", "company": "co", "incorporated": "inc"}
+
+
+def _norm_name_copy(s):
+    if not isinstance(s, str):
+        return ""
+    s = re.sub(r"\(.*?\)", " ", s.lower())
+    s = re.sub(r"/[a-z]{2,4}/?", " ", s)
+    s = re.sub(r"-\s*(cl|class)\s*[a-z]\b", " ", s)
+    s = s.replace("&", " and ")
+    s = re.sub(r"[^a-z0-9 ]", " ", s)
+    toks = [_ABBR.get(t, t) for t in s.split()]
+    out, run = [], []
+    for t in toks:
+        if len(t) == 1 and t.isalpha():
+            run.append(t)
+            continue
+        if run:
+            out.append("".join(run))
+            run = []
+        out.append(t)
+    if run:
+        out.append("".join(run))
+    while out and out[0] == "the":
+        out = out[1:]
+    while out and out[-1] in _LEGAL_TAIL:
+        out.pop()
+    return " ".join(out)
+
+
 def _norm_fn():
-    """polisy_core.norm_name (module 04's cleaning) when available, else polisy_triangulate's copy of it."""
+    """polisy_core.norm_name (module 04's cleaning) when it can be imported, else this script's own copy of it."""
     try:
         import polisy_core as pc
         return pc.norm_name, "polisy_core.norm_name"
     except Exception:  # noqa: BLE001
-        import polisy_triangulate as tri
-        return tri._norm_name_fallback, "polisy_triangulate copy of norm_name"
+        return _norm_name_copy, "copy of polisy_core.norm_name inside cnm_match_run"
 
 
 def strip_tags(s):
