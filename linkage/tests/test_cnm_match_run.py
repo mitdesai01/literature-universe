@@ -18,7 +18,8 @@ tmp = Path(tempfile.mkdtemp(prefix="cnm_run_test_"))
 FIRMS = [("001690", "APPLE INC", 110), ("012141", "MICROSOFT CORP", 118), ("024800", "STRATEGY INC", 2.0),
          ("009999", "BANKAMERICA CORP-OLD", 50), ("055555", "ZETA BIOTECH INC", 2.5),
          ("066666", "AMERICAN", 3.0), ("077777", "AIR EXPRESS INTERNATIONAL CP", 5.0)]
-comp = pd.DataFrame([{"gvkey": g, "fyear": y, "conm": n, "emp": e, "indfmt": "INDL", "state": "CA", "naics": "5112"}
+comp = pd.DataFrame([{"gvkey": g, "fyear": y, "conm": n, "emp": e, "indfmt": "INDL", "state": "CA", "naics": "5112",
+                      "cik": {"001690": "0000320193", "012141": "0000789019"}.get(g)}
                      for g, n, e in FIRMS for y in range(2010, 2023)])
 comp.loc[(comp.gvkey == "009999") & (comp.fyear > 2014), "indfmt"] = "FS"      # leaves the INDL file after 2014
 comp.to_csv(tmp / "comp.csv", index=False)
@@ -28,9 +29,34 @@ dipi.to_csv(tmp / "dipi.csv", index=False)
 EMP = [("v_apple", "Apple Inc.", 30000), ("v_msft", "Microsoft Corp.", 40000), ("v_mstr", "MicroStrategy", 900),
        ("v_boa", "BankAmerica Corporation", 800), ("v_zeta", "Zeta Biotech", 300), ("v_amer", "American", 400),
        ("v_air", "Air Express International", 200), ("v_bakery", "Sunrise Bakery LLC", 50),
-       ("v_apple_small", "Apple", 20), ("v_zeta2", "Zeta Biotech Inc", 300)]   # second employers with the same name
+       ("v_apple_small", "Apple", 20), ("v_zeta2", "Zeta Biotech Inc", 300),   # second employers with the same name
+       ("v_beats", "Beats Electronics", 700), ("v_linkedin", "LinkedIn Corporation", 9000),
+       ("v_delaware", "Delaware", 60)]
 pd.DataFrame([{"vrid": v, "year": y, "company_name": n, "employee_count": w, "dem_workers_raw": 1}
               for v, n, w in EMP for y in range(2012, 2025)]).to_parquet(tmp / "vr.parquet", index=False)
+# WRDS Company Subsidiary Data, as downloaded (zip with one csv)
+import zipfile  # noqa: E402
+cols = ["cik", "gvkey", "accession", "coname", "fdate", "rdate", "secpdate", "subsidiary_name", "clean_company",
+        "location", "country_code", "subdiv_code", "form", "extype", "ex21url", "formurl"]
+sub_rows = [
+    ["0000320193", "001690", "a1", "APPLE INC", "2016-10-26", "2016-09-24", "", "Beats Electronics, LLC",
+     "Beats Electronics LLC", "California", "US", "CA", "10-K", "EX-21.1", "", ""],
+    ["0000320193", "001690", "a1", "APPLE INC", "2016-10-26", "2016-09-24", "", "Apple Operations Europe",
+     "Apple Operations Europe", "Ireland", "IE", "None", "10-K", "EX-21.1", "", ""],              # not US: dropped
+    ["0000789019", "000000", "m1", "MICROSOFT CORP", "2017-08-02", "2017-06-30", "", "LinkedIn Corporation",
+     "LinkedIn Corporation", "Delaware", "US", "DE", "10-K", "EX-21", "", ""],                    # gvkey via CIK
+    ["0000789019", "012141", "m2", "MICROSOFT CORP", "2017-08-02", "2017-06-30", "", "Delaware",
+     "Delaware", "Delaware", "US", "DE", "10-K", "EX-21", "", ""],                                 # a place name
+    ["0000789019", "012141", "m3", "MICROSOFT CORP", "2016-05-01", "", "", "Zeta Biotech",
+     "Zeta Biotech", "Delaware", "US", "DE", "S-4", "EX-21", "", ""],                              # S-4: dropped
+    ["0000789019", "012141", "m4", "MICROSOFT CORP", "2017-08-02", "2017-06-30", "", "Apple Inc",
+     "Apple Inc", "California", "US", "CA", "10-K", "EX-21", "", ""],                             # another firm's
+]
+csvp = tmp / "subs.csv"
+pd.DataFrame(sub_rows, columns=cols).to_csv(csvp, index=False)
+with zipfile.ZipFile(tmp / "Subs_a_2012-12-31.zip", "w") as z:
+    z.write(csvp, "abc123.csv")
+csvp.unlink()
 pd.DataFrame([{"gvkey": "1690", "vrid": "v_apple", "tier": "high"},
               {"gvkey": "55555", "vrid": "v_zeta", "tier": "medium"}]).to_csv(tmp / "m04.csv", index=False)
 
@@ -58,7 +84,8 @@ check("hyphenated names are kept", cmr.strip_tags("COCA-COLA CO") == "COCA-COLA 
 check("d/b/a names are split", cmr.split_dba("Acme Holdings d/b/a Widget World") == ["Acme Holdings", "Widget World"])
 
 res = cmr.run({"COMP": tmp / "comp.csv", "DIPI": tmp / "dipi.csv", "VR": tmp / "vr.parquet", "PANEL": tmp / "none",
-               "M04": tmp / "m04.csv", "OUT": tmp / "out", "K": 3, "RECALL_FIRMS": 3,
+               "M04": tmp / "m04.csv", "OUT": tmp / "out", "K": 3, "RECALL_FIRMS": 3, "TAG": "v2",
+               "SUBS": tmp / "Subs_*.zip",
                "SAMPLE": {"exact": 2, ">=0.95": 2, "0.90-0.95": 2, "0.85-0.90": 2, "0.80-0.85": 2, "0.75-0.80": 2,
                           "<0.75": 2}},
               encoder=(trigram, {"model": "trigram stand-in"}))
@@ -90,6 +117,21 @@ try:
 except RuntimeError:
     check("a collapsed model stops the run", True)
 check("report written under the new tag", (out / "cnm_run_report_v2.xlsx").exists())
+subs = res["subsidiaries"]
+acc_s = subs[subs.auto_accept_sub]
+check("Beats enters Apple as a subsidiary (exact subsidiary name)",
+      set(acc_s[acc_s.gvkey == "001690"].vrid) == {"v_beats"})
+check("LinkedIn enters Microsoft through the CIK link (no gvkey in the file)",
+      set(acc_s[acc_s.gvkey == "012141"].vrid) == {"v_linkedin"})
+check("a place name ('Delaware') is never accepted", not acc_s.vrid.eq("v_delaware").any())
+check("S-4 and non-US rows are ignored", not subs.subsidiary_name.isin(["Zeta Biotech", "Apple Operations Europe"]).any())
+check("a subsidiary named like another firm ('Apple Inc' under Microsoft) is blocked",
+      not acc_s[acc_s.gvkey == "012141"].vrid.isin(["v_apple", "v_apple_small"]).any())
+check("an employer that belongs to another firm is blocked",
+      bool(subs.loc[(subs.gvkey == "012141") & (subs.vrid == "v_apple"), "other_firm_conflict"].all())
+      and not acc_s[(acc_s.gvkey == "012141")].vrid.eq("v_apple").any())
+check("report has the subsidiary sheets", {"Subsidiary matches", "Firms with most subsidiaries"}
+      <= set(pd.ExcelFile(out / "cnm_run_report_v2.xlsx").sheet_names))
 shutil.rmtree(tmp, ignore_errors=True)
 print(f"\n{sum(checks)}/{len(checks)} checks passed")
 sys.exit(0 if all(checks) else 1)

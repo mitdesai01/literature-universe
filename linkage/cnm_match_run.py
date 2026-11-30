@@ -38,7 +38,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-__version__ = "1.1 (2026-11-29)"
+__version__ = "1.2 (2026-11-30)"
 
 BASE = Path(os.environ.get("POLISY_BASE", "/content/drive/MyDrive/POLISY"))
 CONFIG = {
@@ -48,7 +48,7 @@ CONFIG = {
     "PANEL": BASE / "polisy_da/data/panels/paper1_analytical.parquet",   # optional: the Paper-1 analytical sample
     "M04": BASE / "polisy_da/data/keys/cw_vrid_gvkey.csv",               # optional: module 04's name match
     "OUT": BASE / "polisy_da/data/keys/cnm",
-    "TAG": "v2",
+    "TAG": "v3",
     "FIRM_YEARS": (2012, 2021),
     "VR_YEARS": (2012, 2022),
     # The model that scores names. LinkTransformer's company-name model (Arora and Dell 2023) is the default: the
@@ -68,6 +68,10 @@ CONFIG = {
     "SAMPLE": {"exact": 50, ">=0.95": 60, "0.90-0.95": 80, "0.85-0.90": 100, "0.80-0.85": 100,
                "0.75-0.80": 60, "<0.75": 60},
     "RECALL_FIRMS": 150,
+    # subsidiaries: SEC Exhibit 21 lists from WRDS Company Subsidiary Data (zip or csv files); set to None to skip
+    "SUBS": BASE / "data/Subs_*.zip",
+    "SUB_FORMS": ("10-K", "10-K/A", "10-K405", "10-KT", "10-KT/A"),   # annual reports only (S-4 etc. describe deals)
+    "SUB_YEARS": (2011, 2023),   # fiscal years of the parent's 10-K that are kept (VRscores 2012-2022, one year either side)
 }
 BANDS = [(0.95, 9, ">=0.95"), (0.90, 0.95, "0.90-0.95"), (0.85, 0.90, "0.85-0.90"), (0.80, 0.85, "0.80-0.85"),
          (0.75, 0.80, "0.75-0.80"), (-9, 0.75, "<0.75")]
@@ -295,8 +299,32 @@ def sanity_check(enc):
 
 
 def _unit(x):
+    x = np.asarray(x, dtype=np.float32)
     n = np.linalg.norm(x, axis=1, keepdims=True)
-    return x / np.where(n > 0, n, 1.0)
+    return (x / np.where(n > 0, n, 1.0)).astype(np.float32)
+
+
+def _topk(EQ, ER, k, batch):
+    """Indices and scores of the k most similar rows of ER for every row of EQ (on the GPU when there is one)."""
+    k = min(k, len(ER))
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            raise ImportError
+        er = torch.from_numpy(ER).cuda()
+        I, V = [], []
+        for s in range(0, len(EQ), batch * 8):
+            v, i = torch.topk(torch.from_numpy(EQ[s:s + batch * 8]).cuda() @ er.T, k, dim=1)
+            I.append(i.cpu().numpy()); V.append(v.cpu().numpy())
+        del er
+        return np.vstack(I), np.vstack(V)
+    except ImportError:
+        I, V = [], []
+        for s in range(0, len(EQ), batch):
+            S = EQ[s:s + batch] @ ER.T
+            i = np.argpartition(-S, k - 1, axis=1)[:, :k]
+            V.append(np.take_along_axis(S, i, axis=1)); I.append(i)
+        return (np.vstack(I), np.vstack(V)) if I else (np.zeros((0, k), int), np.zeros((0, k)))
 
 
 def model_stage(Q, R, enc, C):
@@ -307,15 +335,9 @@ def model_stage(Q, R, enc, C):
     EQ, ER = _unit(enc(uq.tolist())), _unit(enc(ur.tolist()))
     log(f"  embedded in {time.time() - t0:.0f}s")
     qpos = pd.Series(np.arange(len(uq)), index=uq.values)
-    rows = []
-    top = min(50, len(ur))
-    for s in range(0, len(EQ), C["BATCH"]):
-        S = EQ[s:s + C["BATCH"]] @ ER.T
-        idx = np.argpartition(-S, top - 1, axis=1)[:, :top]
-        for i in range(idx.shape[0]):
-            for j in idx[i]:
-                rows.append((s + i, int(j), float(S[i, j])))
-    C_ = pd.DataFrame(rows, columns=["qe", "re", "cosine_score"])
+    I, V = _topk(EQ, ER, 50, C["BATCH"])
+    C_ = pd.DataFrame({"qe": np.repeat(np.arange(len(EQ)), I.shape[1]), "re": I.ravel(),
+                       "cosine_score": V.ravel().astype(float)})
     C_["name_embed_q"] = uq.values[C_.qe]
     C_["name_embed_r"] = ur.values[C_.re]
     q_rows = Q[["gvkey", "name_raw", "name_source", "name_embed"]].rename(columns={"name_embed": "name_embed_q"})
@@ -346,7 +368,113 @@ def model_stage(Q, R, enc, C):
         log(f"  self-check on {len(chk)} pairs: largest difference from compare_companies {diff:.2e}")
         if diff > 1e-3:
             raise RuntimeError("scores differ from the library's compare_companies: stop and check the model version")
-    return C_, score_pairs
+    return C_, score_pairs, (ur, ER)
+
+
+# ----------------------------------------------------------------------------------------------- subsidiaries
+_PLACES = {"united states", "usa", "us", "canada", "china", "mexico", "germany", "united kingdom", "uk", "japan",
+           "france", "india", "brazil", "netherlands", "ireland", "delaware", "nevada", "texas", "california",
+           "new york", "florida", "illinois", "ohio", "georgia", "virginia", "washington", "none", "nan", "n a", "na"}
+
+
+def exhibit21_names(C, gvkeys, norm):
+    """US subsidiary names from the parents' 10-K Exhibit 21, by gvkey, with the fiscal years they were listed."""
+    import glob
+    import tempfile
+    import zipfile
+    try:
+        import duckdb
+    except ImportError as e:  # pragma: no cover
+        raise SystemExit("subsidiary files need duckdb: run  %pip install -q duckdb  first") from e
+    files = sorted(glob.glob(str(C["SUBS"])))
+    if not files:
+        log(f"subsidiaries: no files match {C['SUBS']}; the subsidiary pass is skipped")
+        return None
+    tmp = Path(tempfile.mkdtemp(prefix="exhibit21_"))
+    csvs = []
+    for f in files:
+        if f.lower().endswith(".zip"):
+            with zipfile.ZipFile(f) as z:
+                for m in z.namelist():
+                    if m.lower().endswith(".csv"):
+                        z.extract(m, tmp / Path(f).stem)
+                        csvs.append(str(tmp / Path(f).stem / m))
+        else:
+            csvs.append(f)
+    log(f"subsidiaries: reading {len(csvs)} file(s) from {len(files)} download(s)")
+    c = duckdb.connect()
+    forms = ", ".join("'" + x + "'" for x in C["SUB_FORMS"])
+    src = "[" + ", ".join("'" + p.replace("'", "''") + "'" for p in csvs) + "]"
+    s = c.execute(f"""
+        SELECT lpad(gvkey, 6, '0') AS gvkey, cik, coalesce(nullif(clean_company, ''), subsidiary_name) AS sub_name,
+               subdiv_code AS sub_state, TRY_CAST(rdate AS DATE) AS rdate, TRY_CAST(fdate AS DATE) AS fdate
+        FROM read_csv({src}, header=true, all_varchar=true, union_by_name=true)
+        WHERE form IN ({forms}) AND country_code = 'US'""").df()
+    c.close()
+    # filers without a gvkey in the file: link through the CIK in Compustat when it has one
+    comp = pd.read_csv(C["COMP"], dtype=str, usecols=lambda x: x.lower() in ("gvkey", "cik"), low_memory=False)
+    comp.columns = [x.lower() for x in comp.columns]
+    if "cik" in comp.columns:
+        ckey = (comp.dropna(subset=["cik"]).assign(cik=lambda d: d.cik.str.zfill(10), gvkey=lambda d: d.gvkey.str.zfill(6))
+                .drop_duplicates("cik").set_index("cik").gvkey)
+        miss = s.gvkey.isna() | s.gvkey.eq("000000")
+        s.loc[miss, "gvkey"] = s.loc[miss, "cik"].astype(str).str.zfill(10).map(ckey)
+    s = s[s.gvkey.isin(gvkeys)].dropna(subset=["sub_name"])
+    d = s.rdate.fillna(s.fdate)
+    s["fyear"] = d.dt.year - (d.dt.month <= 5).astype(int)          # Compustat's fiscal-year rule
+    s = s[s.fyear.between(*C["SUB_YEARS"])]
+    g = (s.groupby(["gvkey", "sub_name"])
+         .agg(sub_first_year=("fyear", "min"), sub_last_year=("fyear", "max"), sub_n_years=("fyear", "nunique"),
+              sub_state=("sub_state", "first")).reset_index())
+    g = add_forms(g.rename(columns={"sub_name": "name_raw"}), "name_raw", norm)
+    junk = (g.name_norm.str.len() <= 3) | g.name_norm.isin(_PLACES) | g.name_norm.str.fullmatch(r"[ivx]+")
+    g["generic_flag"] = g.generic_flag | junk
+    log(f"subsidiaries: {len(g):,} US subsidiary names for {g.gvkey.nunique():,} of your firms "
+        f"({int(junk.sum()):,} too short or place names, kept out of automatic accepts)")
+    return g[g.name_embed != ""].reset_index(drop=True)
+
+
+def subsidiary_stage(SN, R, enc, ref_emb, accepted_firm_pairs, C, firm_names=None):
+    """Each subsidiary name against every employer name: the exact match and the model's best employer."""
+    ur, ER = ref_emb
+    ex = SN[SN.name_norm != ""].merge(R[["vrid", "name_norm"]], on="name_norm")
+    ex = ex[["gvkey", "name_raw", "vrid"]].assign(exact_flag=True)
+    us = pd.Series(SN.name_embed.unique())
+    log(f"subsidiaries: embedding {len(us):,} subsidiary names")
+    I, V = _topk(_unit(enc(us.tolist())), ER, 2, C["BATCH"])
+    best = pd.DataFrame({"name_embed": us.values, "name_embed_r": ur.values[I[:, 0]],
+                         "sub_score": V[:, 0].astype(float), "sub_gap": (V[:, 0] - V[:, 1]).astype(float)})
+    m = SN.merge(best, on="name_embed").merge(
+        R[["vrid", "company_name", "name_embed"]].rename(columns={"name_embed": "name_embed_r"}), on="name_embed_r")
+    m = pd.concat([m, SN.merge(ex, on=["gvkey", "name_raw"])], ignore_index=True)
+    m["exact_flag"] = m.exact_flag.eq(True)
+    m = (m.sort_values(["gvkey", "vrid", "exact_flag", "sub_score"], ascending=[True, True, False, False])
+         .drop_duplicates(["gvkey", "vrid"]))
+    m = m.merge(R.drop_duplicates("vrid")[["vrid", "company_name", "vr_year_first", "vr_year_last", "vr_emp_median",
+                                            "vr_emp_max"]].rename(columns={"company_name": "vr_name"}), on="vrid")
+    acc = accepted_firm_pairs
+    other = acc.groupby("vrid").gvkey.agg(set)
+    m["already_firm_match"] = pd.MultiIndex.from_frame(m[["gvkey", "vrid"]]).isin(pd.MultiIndex.from_frame(acc))
+    m["other_firm_conflict"] = [bool(other.get(v, set()) - {g}) for g, v in zip(m.gvkey, m.vrid)]
+    if firm_names is not None:            # the subsidiary name is another firm's own name (e.g. 'Apple Inc')
+        owners = firm_names[firm_names.name_norm != ""].groupby("name_norm").gvkey.agg(set)
+        own = [bool(owners.get(n, set()) - {g}) for g, n in zip(m.gvkey, m.name_norm)]
+        m["other_firm_conflict"] = m.other_firm_conflict | pd.Series(own, index=m.index)
+    m["sub_conflict"] = m.vrid.map(m[m.exact_flag].groupby("vrid").gvkey.nunique()).fillna(0) > 1
+    bad = m.short_flag | m.generic_flag | m.other_firm_conflict | m.sub_conflict | m.already_firm_match
+    m["auto_accept_sub"] = m.exact_flag & ~bad
+    m["review_sub"] = ~m.exact_flag & (m.sub_score >= C["CUTOFF"]) & (m.sub_gap >= C["NEAR_TIE"]) & ~bad
+    m["relation"] = "subsidiary"
+    keep = ["gvkey", "name_raw", "vrid", "vr_name", "exact_flag", "sub_score", "sub_gap", "auto_accept_sub",
+            "review_sub", "already_firm_match", "other_firm_conflict", "sub_conflict", "short_flag", "generic_flag",
+            "sub_first_year", "sub_last_year", "sub_n_years", "sub_state", "vr_year_first", "vr_year_last",
+            "vr_emp_median", "vr_emp_max", "relation"]
+    m = m[keep].rename(columns={"name_raw": "subsidiary_name"})
+    m["sub_score"], m["sub_gap"] = m.sub_score.round(4), m.sub_gap.round(4)
+    log(f"subsidiaries: {int(m.auto_accept_sub.sum()):,} employers accepted (exact subsidiary name), "
+        f"{int(m.review_sub.sum()):,} model matches for review, for "
+        f"{m[m.auto_accept_sub | m.review_sub].gvkey.nunique():,} firms")
+    return m[m.exact_flag | (m.sub_score >= C["CUTOFF"] - 0.05)].reset_index(drop=True)
 
 
 # ----------------------------------------------------------------------------------------------- the run
@@ -374,7 +502,7 @@ def run(config=None, encoder=None):
     enc, model_info = encoder if encoder is not None else make_encoder(C)
     model_info["sanity_check"] = sanity_check(enc)
     man = _manifest(C, model_info, norm_src, out)
-    cand, score_pairs = model_stage(Q, R, enc, C)
+    cand, score_pairs, ref_emb = model_stage(Q, R, enc, C)
 
     m04 = None
     if Path(C["M04"]).exists():
@@ -437,10 +565,21 @@ def run(config=None, encoder=None):
                                                                 right=False, labels=[b[2] for b in BANDS[::-1]])
                               .astype(str))
 
+    # subsidiaries (Exhibit 21): a second pass with subsidiary names, accepted employers enter as subsidiaries
+    subs = None
+    if C.get("SUBS"):
+        SN = exhibit21_names(C, set(Q.gvkey), norm)
+        if SN is not None and len(SN):
+            SN.to_parquet(out / f"cnm_subsidiary_names_{tag}.parquet", index=False)
+            subs = subsidiary_stage(SN, R, enc, ref_emb, cand.loc[cand.auto_accept, ["gvkey", "vrid"]].drop_duplicates(),
+                                    C, firm_names=Q[["gvkey", "name_norm"]])
+            subs = subs.merge(cand.drop_duplicates("gvkey")[["gvkey", "gvkey_name"]], on="gvkey", how="left")
+            subs.to_parquet(out / f"cnm_sub_candidates_{tag}.parquet", index=False)
+
     review, recall = _review_samples(cand, firms, C, out)
-    report = _report(C, man, firm_source, n_firms, Q, R, ex, cand, firms, m04, review, recall, out)
+    report = _report(C, man, firm_source, n_firms, Q, R, ex, cand, firms, m04, review, recall, out, subs)
     log(f"done in {time.time() - t0:.0f}s. Send this file: {report}")
-    return {"candidates": cand, "firms": firms, "report": report}
+    return {"candidates": cand, "firms": firms, "subsidiaries": subs, "report": report}
 
 
 # ----------------------------------------------------------------------------------------------- step 7
@@ -492,7 +631,7 @@ def _review_samples(cand, firms, C, out):
 
 
 # ----------------------------------------------------------------------------------------------- report
-def _report(C, man, firm_source, n_firms, Q, R, ex, cand, firms, m04, review, recall, out):
+def _report(C, man, firm_source, n_firms, Q, R, ex, cand, firms, m04, review, recall, out, subs=None):
     tag = C["TAG"]
     acc = cand[cand.auto_accept]
     funnel = pd.DataFrame([
@@ -517,6 +656,20 @@ def _report(C, man, firm_source, n_firms, Q, R, ex, cand, firms, m04, review, re
         ("Automatic accepts where the firm left Compustat before the employer's last year",
          int(acc.years_gap_flag.sum()), "acquired or delisted firms: check"),
     ], columns=["measure", "value", "note"])
+    if subs is not None:
+        firms_acc = set(acc.gvkey)
+        sub_firms = set(subs.loc[subs.auto_accept_sub, "gvkey"])
+        funnel = pd.concat([funnel, pd.DataFrame([
+            ("Subsidiary pass (Exhibit 21, US subsidiaries, parents' 10-Ks)", "", ""),
+            ("  employers accepted through an exact subsidiary name", int(subs.auto_accept_sub.sum()),
+             "enter the firm as subsidiaries"),
+            ("  firms that gain at least one subsidiary employer", len(sub_firms), ""),
+            ("  of which firms with no match by their own name", len(sub_firms - firms_acc), "new firms covered"),
+            ("  model matches of subsidiary names for review (score >= cutoff, no near tie)",
+             int(subs.review_sub.sum()), "not accepted until reviewed"),
+            ("  subsidiary matches blocked: employer belongs to another firm", int(subs.other_firm_conflict.sum()),
+             "check by hand"),
+        ], columns=["measure", "value", "note"])], ignore_index=True)
     bands = (firms.groupby("group").agg(firms=("top_score", "size"), median_top_score=("top_score", "median"))
              .reindex(["exact"] + [b[2] for b in BANDS]))
     edges = [-1.0] + [round(x, 2) for x in np.arange(0.30, 1.0, 0.05)] + [1.0001]   # top bin includes 1.0
@@ -581,6 +734,17 @@ def _report(C, man, firm_source, n_firms, Q, R, ex, cand, firms, m04, review, re
         comp04.to_excel(x, sheet_name="Module 04 comparison", index=False)
         disagree.to_excel(x, sheet_name="Module 04 disagreements", index=False)
         strata.reset_index().to_excel(x, sheet_name="Review sample", index=False)
+        if subs is not None:
+            show_s = ["gvkey", "gvkey_name", "subsidiary_name", "vr_name", "exact_flag", "sub_score", "auto_accept_sub",
+                      "review_sub", "other_firm_conflict", "sub_first_year", "sub_last_year", "vr_emp_median"]
+            pick = pd.concat([subs[subs.auto_accept_sub].sample(min(300, int(subs.auto_accept_sub.sum())), random_state=1),
+                              subs[subs.review_sub].sample(min(300, int(subs.review_sub.sum())), random_state=1)])
+            pick[show_s].to_excel(x, sheet_name="Subsidiary matches", index=False)
+            per = (subs[subs.auto_accept_sub].groupby("gvkey").agg(firm=("gvkey_name", "first"),
+                                                                   subsidiary_employers=("vrid", "nunique"),
+                                                                   workers=("vr_emp_max", "sum"))
+                   .sort_values("subsidiary_employers", ascending=False).head(300).reset_index())
+            per.to_excel(x, sheet_name="Firms with most subsidiaries", index=False)
         run_sheet.to_excel(x, sheet_name="Run", index=False)
     print(funnel.to_string(index=False))
     return path
