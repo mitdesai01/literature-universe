@@ -38,17 +38,18 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-__version__ = "1.2 (2026-11-30)"
+__version__ = "1.3 (2026-11-30)"
 
 BASE = Path(os.environ.get("POLISY_BASE", "/content/drive/MyDrive/POLISY"))
 CONFIG = {
     "COMP": BASE / "polisy_da/data/raw/Compustat_Final.csv",
     "DIPI": BASE / "data/Organizational Leadership File.csv",
     "VR": BASE / "polisy_da/data/canonical/vr_employer.parquet",
-    "PANEL": BASE / "polisy_da/data/panels/paper1_analytical.parquet",   # optional: the Paper-1 analytical sample
+    "PANEL": BASE / "data/07_analytical_sample.csv",   # the Paper-1 analytical sample (only gvkey, fyear and
+                                                       # name_permno_adj are read from it; never its political columns)
     "M04": BASE / "polisy_da/data/keys/cw_vrid_gvkey.csv",               # optional: module 04's name match
     "OUT": BASE / "polisy_da/data/keys/cnm",
-    "TAG": "v3",
+    "TAG": "v4",
     "FIRM_YEARS": (2012, 2021),
     "VR_YEARS": (2012, 2022),
     # The model that scores names. LinkTransformer's company-name model (Arora and Dell 2023) is the default: the
@@ -72,6 +73,8 @@ CONFIG = {
     "SUBS": BASE / "data/Subs_*.zip",
     "SUB_FORMS": ("10-K", "10-K/A", "10-K405", "10-KT", "10-KT/A"),   # annual reports only (S-4 etc. describe deals)
     "SUB_YEARS": (2011, 2023),   # fiscal years of the parent's 10-K that are kept (VRscores 2012-2022, one year either side)
+    "SUB_COMMON_ZIPF": 3.0,      # a one-word subsidiary name this common in English (wordfreq) goes to review
+    "SUB_CHECK_N": 100,          # accepted subsidiary matches drawn for the hand check
 }
 BANDS = [(0.95, 9, ">=0.95"), (0.90, 0.95, "0.90-0.95"), (0.85, 0.90, "0.85-0.90"), (0.80, 0.85, "0.80-0.85"),
          (0.75, 0.80, "0.75-0.80"), (-9, 0.75, "<0.75")]
@@ -149,6 +152,28 @@ def embed_form(s):
     return re.sub(r"^the\s+", "", s).strip()
 
 
+# Compustat abbreviations, written out before matching (firm names only; VRscores names are written in full)
+ABBREV = {"intl": "international", "bldg": "building", "bldgs": "buildings", "hldgs": "holdings", "hldg": "holding",
+          "hlds": "holdings", "finl": "financial", "ins": "insurance", "invst": "investment",
+          "invt": "investment", "mgmt": "management", "mgt": "management", "pptys": "properties", "ppty": "property",
+          "rlty": "realty", "mortg": "mortgage", "mtg": "mortgage", "grp": "group", "svcs": "services", "svc": "service",
+          "sys": "systems", "tr": "trust", "natl": "national", "amer": "american", "pharm": "pharmaceuticals",
+          "pharma": "pharmaceuticals", "technolog": "technology", "technologi": "technologies",
+          "resh": "research", "prtnrs": "partners", "ptnrs": "partners", "cos": "companies", "mfg": "manufacturing",
+          "util": "utilities", "elec": "electric", "prods": "products", "prod": "products", "engr": "engineering",
+          "entmt": "entertainment", "hlth": "health", "commwlth": "commonwealth", "bancshrs": "bancshares",
+          "assn": "association", "assoc": "associates", "devel": "development", "dev": "development",
+          "comms": "communications", "communic": "communications", "telecomm": "telecommunications",
+          "entrp": "enterprises",
+          "ctr": "center", "ctrs": "centers", "sci": "sciences",
+          "eqty": "equity", "inds": "industries", "ind": "industries", "cp": "corp"}
+
+
+def expand_abbrev(name):
+    """'INSTALLED BLDG PRODUCTS INC' -> 'INSTALLED building products INC' (whole words only)."""
+    return re.sub(r"[A-Za-z]+", lambda m: ABBREV.get(m.group(0).lower(), m.group(0)), str(name))
+
+
 def split_dba(name):
     """'A d/b/a B' -> ['A', 'B']; other names unchanged."""
     parts = re.split(r"\s+(?:d/b/a|dba|d\.b\.a\.)\s+", str(name), flags=re.I)
@@ -209,12 +234,26 @@ def firm_list(C, norm):
     dipi = pd.read_csv(C["DIPI"], usecols=["gvkey", "companyName", "year"], dtype={"gvkey": str})
     dipi["gvkey"] = dipi.gvkey.str.zfill(6)
     panel = Path(C["PANEL"])
+    pnames = None
     if panel.exists():
-        p = pd.read_parquet(panel)
+        want = {"gvkey", "fyear", "year", "name_permno_adj"}          # never the political columns
+        if panel.suffix.lower() == ".parquet":
+            import pyarrow.parquet as pq
+            p = pd.read_parquet(panel, columns=[c for c in pq.read_schema(panel).names if c.lower() in want])
+        elif panel.suffix.lower() == ".dta":
+            with pd.read_stata(panel, iterator=True) as r:
+                cols = [c for c in r.varlist if c.lower() in want]
+            p = pd.read_stata(panel, columns=cols, convert_categoricals=False)
+        else:
+            p = pd.read_csv(panel, usecols=lambda c: c.lower() in want, low_memory=False)
         p.columns = [c.lower() for c in p.columns]
         ycol = "fyear" if "fyear" in p.columns else "year"
-        gv = set(p.loc[pd.to_numeric(p[ycol], errors="coerce").between(y0, y1), "gvkey"].astype(str).str.zfill(6))
-        source = f"Paper-1 analytical sample ({panel.name}), fiscal years {y0}-{y1}"
+        p["gvkey"] = p.gvkey.astype(str).str.replace(r"\.0+$", "", regex=True).str.zfill(6)
+        p = p[pd.to_numeric(p[ycol], errors="coerce").between(y0, y1)]
+        gv = set(p.gvkey)
+        if "name_permno_adj" in p.columns:
+            pnames = p[["gvkey", "name_permno_adj"]].dropna().drop_duplicates()
+        source = f"Paper-1 analytical sample ({panel.name}), firms with a fiscal year in {y0}-{y1}"
     else:
         gv = set(win.gvkey) & set(dipi.loc[dipi.year.between(y0, y1), "gvkey"])
         source = (f"FALLBACK: firms in both DIPI and Compustat in {y0}-{y1} (no Paper-1 panel file found; this is "
@@ -224,10 +263,13 @@ def firm_list(C, norm):
              .rename(columns={"conm": "name_raw"}).assign(name_source="compustat_conm"),
              dipi[dipi.gvkey.isin(gv)][["gvkey", "companyName"]].drop_duplicates()
              .rename(columns={"companyName": "name_raw"}).assign(name_source="dipi_companyName")]
+    if pnames is not None:
+        names.append(pnames.rename(columns={"name_permno_adj": "name_raw"}).assign(name_source="discern_name_permno_adj"))
     Q = pd.concat(names).dropna()
     Q = Q.assign(name_raw=Q.name_raw.map(split_dba)).explode("name_raw").drop_duplicates(["gvkey", "name_raw"])
     Q["trunc_flag"] = Q.name_raw.str.len() >= C["TRUNC_LEN"]
-    Q = add_forms(Q, "name_raw", norm)
+    Q["name_expanded"] = Q.name_raw.map(lambda x: expand_abbrev(strip_tags(x)))
+    Q = add_forms(Q, "name_expanded", norm)
     Q = Q[Q.name_embed != ""].reset_index(drop=True)
     ctx_cols = [c for c in ("tic", "city", "state", "naics", "weburl") if c in win.columns]
     win = win.assign(emp=pd.to_numeric(win["emp"], errors="coerce") if "emp" in win.columns else np.nan)
@@ -377,6 +419,26 @@ _PLACES = {"united states", "usa", "us", "canada", "china", "mexico", "germany",
            "new york", "florida", "illinois", "ohio", "georgia", "virginia", "washington", "none", "nan", "n a", "na"}
 
 
+_LEGAL = {"inc", "incorporated", "corp", "corporation", "co", "company", "llc", "l", "c", "ltd", "limited", "lp",
+          "llp", "plc", "pllc", "pc", "the", "na", "sa"}
+
+
+def strict_key(s):
+    """A stricter key than norm_name for subsidiary names: only legal endings go, words like 'holdings' or 'group'
+    stay, so 'Logistics Holdings Inc' no longer equals 'Logistics'."""
+    s = re.sub(r"\(.*?\)", " ", strip_tags(str(s)).lower()).replace("&", " and ")
+    words = [w for w in re.sub(r"[^a-z0-9 ]", " ", s).split() if w not in _LEGAL]
+    return " ".join(words)
+
+
+def _common(word, zipf):
+    try:
+        from wordfreq import zipf_frequency
+        return zipf_frequency(word, "en") >= zipf
+    except ImportError:          # without wordfreq every one-word name goes to review
+        return True
+
+
 def exhibit21_names(C, gvkeys, norm):
     """US subsidiary names from the parents' 10-K Exhibit 21, by gvkey, with the fiscal years they were listed."""
     import glob
@@ -427,7 +489,13 @@ def exhibit21_names(C, gvkeys, norm):
          .agg(sub_first_year=("fyear", "min"), sub_last_year=("fyear", "max"), sub_n_years=("fyear", "nunique"),
               sub_state=("sub_state", "first")).reset_index())
     g = add_forms(g.rename(columns={"sub_name": "name_raw"}), "name_raw", norm)
-    junk = (g.name_norm.str.len() <= 3) | g.name_norm.isin(_PLACES) | g.name_norm.str.fullmatch(r"[ivx]+")
+    g["sub_key"] = g.name_raw.map(strict_key)
+    junk = ((g.sub_key.str.len() <= 3) | g.sub_key.isin(_PLACES) | g.sub_key.str.fullmatch(r"[ivx]+")
+            | g.name_norm.isin(_PLACES))
+    one = g.sub_key.str.split().str.len().eq(1)
+    common = pd.Series(False, index=g.index)
+    common[one] = g.loc[one, "sub_key"].map(lambda w: _common(w, C.get("SUB_COMMON_ZIPF", 3.0)))
+    g["common_word_flag"] = common
     g["generic_flag"] = g.generic_flag | junk
     log(f"subsidiaries: {len(g):,} US subsidiary names for {g.gvkey.nunique():,} of your firms "
         f"({int(junk.sum()):,} too short or place names, kept out of automatic accepts)")
@@ -437,7 +505,9 @@ def exhibit21_names(C, gvkeys, norm):
 def subsidiary_stage(SN, R, enc, ref_emb, accepted_firm_pairs, C, firm_names=None):
     """Each subsidiary name against every employer name: the exact match and the model's best employer."""
     ur, ER = ref_emb
-    ex = SN[SN.name_norm != ""].merge(R[["vrid", "name_norm"]], on="name_norm")
+    if "sub_key" not in R.columns:
+        R = R.assign(sub_key=R.company_name.map(strict_key))
+    ex = SN[SN.sub_key != ""].merge(R[["vrid", "sub_key"]], on="sub_key")
     ex = ex[["gvkey", "name_raw", "vrid"]].assign(exact_flag=True)
     us = pd.Series(SN.name_embed.unique())
     log(f"subsidiaries: embedding {len(us):,} subsidiary names")
@@ -461,18 +531,22 @@ def subsidiary_stage(SN, R, enc, ref_emb, accepted_firm_pairs, C, firm_names=Non
         own = [bool(owners.get(n, set()) - {g}) for g, n in zip(m.gvkey, m.name_norm)]
         m["other_firm_conflict"] = m.other_firm_conflict | pd.Series(own, index=m.index)
     m["sub_conflict"] = m.vrid.map(m[m.exact_flag].groupby("vrid").gvkey.nunique()).fillna(0) > 1
+    m["common_word_flag"] = m.common_word_flag.eq(True)
     bad = m.short_flag | m.generic_flag | m.other_firm_conflict | m.sub_conflict | m.already_firm_match
-    m["auto_accept_sub"] = m.exact_flag & ~bad
-    m["review_sub"] = ~m.exact_flag & (m.sub_score >= C["CUTOFF"]) & (m.sub_gap >= C["NEAR_TIE"]) & ~bad
+    m["auto_accept_sub"] = m.exact_flag & ~bad & ~m.common_word_flag
+    m["review_sub"] = m.exact_flag & ~bad & m.common_word_flag          # common one-word names: a person decides
+    # the model's best employer for a subsidiary name is kept for reference only: it is never accepted or reviewed
+    m["model_only"] = ~m.exact_flag
     m["relation"] = "subsidiary"
     keep = ["gvkey", "name_raw", "vrid", "vr_name", "exact_flag", "sub_score", "sub_gap", "auto_accept_sub",
-            "review_sub", "already_firm_match", "other_firm_conflict", "sub_conflict", "short_flag", "generic_flag",
+            "review_sub", "model_only", "already_firm_match", "other_firm_conflict", "sub_conflict", "short_flag",
+            "generic_flag", "common_word_flag",
             "sub_first_year", "sub_last_year", "sub_n_years", "sub_state", "vr_year_first", "vr_year_last",
             "vr_emp_median", "vr_emp_max", "relation"]
     m = m[keep].rename(columns={"name_raw": "subsidiary_name"})
     m["sub_score"], m["sub_gap"] = m.sub_score.round(4), m.sub_gap.round(4)
     log(f"subsidiaries: {int(m.auto_accept_sub.sum()):,} employers accepted (exact subsidiary name), "
-        f"{int(m.review_sub.sum()):,} model matches for review, for "
+        f"{int(m.review_sub.sum()):,} common one-word names for review, for "
         f"{m[m.auto_accept_sub | m.review_sub].gvkey.nunique():,} firms")
     return m[m.exact_flag | (m.sub_score >= C["CUTOFF"] - 0.05)].reset_index(drop=True)
 
@@ -575,6 +649,7 @@ def run(config=None, encoder=None):
                                     C, firm_names=Q[["gvkey", "name_norm"]])
             subs = subs.merge(cand.drop_duplicates("gvkey")[["gvkey", "gvkey_name"]], on="gvkey", how="left")
             subs.to_parquet(out / f"cnm_sub_candidates_{tag}.parquet", index=False)
+            _sub_check_sheet(subs, C, out)
 
     review, recall = _review_samples(cand, firms, C, out)
     report = _report(C, man, firm_source, n_firms, Q, R, ex, cand, firms, m04, review, recall, out, subs)
@@ -630,6 +705,42 @@ def _review_samples(cand, firms, C, out):
     return key, rsheet
 
 
+def _sub_check_sheet(subs, C, out):
+    """Two sheets for people: a blind random sample of accepted subsidiary matches (to measure their precision), and
+    every exact match on a common one-word name (e.g. 'Google', 'Henry'), largest employer first, to decide."""
+    tag = C["TAG"]
+    path = out / f"cnm_review_subsidiaries_{tag}.xlsx"
+    if path.exists():
+        log(f"{path.name} exists and is kept (delete it to draw a new sample)")
+        return
+    cols = ["gvkey_name", "subsidiary_name", "vr_name", "sub_first_year", "sub_last_year", "sub_state",
+            "vr_year_first", "vr_year_last", "vr_emp_max"]
+    acc = subs[subs.auto_accept_sub]
+    smp = acc.sample(min(C["SUB_CHECK_N"], len(acc)), random_state=C["SEED"]).reset_index(drop=True)
+    smp["check_id"] = [f"S{i + 1:04d}" for i in range(len(smp))]
+    com = subs[subs.review_sub].sort_values("vr_emp_max", ascending=False).reset_index(drop=True)
+    com["check_id"] = [f"W{i + 1:05d}" for i in range(len(com))]
+    with pd.ExcelWriter(path) as x:
+        pd.DataFrame({"How to code": [
+            "Prepared for the Research Team", "",
+            "Each row: a firm, a subsidiary it listed in its 10-K (Exhibit 21), and the VRscores employer with that name.",
+            "code: 1 = the VRscores employer is this subsidiary (part of the firm); 0 = a different organization; "
+            "? = cannot tell. Use websites and the 10-K. Never use party or donation data.",
+            "Sheet 'Accepted sample': a random sample of automatic accepts, to measure how often they are right.",
+            "Sheet 'Common one-word names': not accepted until coded. Largest employers first: they carry most of the "
+            "weight, so code from the top and stop where the employers become very small."]}
+        ).to_excel(x, sheet_name="How to code", index=False)
+        smp[["check_id"] + [c for c in cols if c in smp.columns]].assign(code="", note="").to_excel(
+            x, sheet_name="Accepted sample", index=False)
+        com[["check_id"] + [c for c in cols if c in com.columns]].assign(code="", note="").to_excel(
+            x, sheet_name="Common one-word names", index=False)
+    pd.concat([smp[["check_id", "gvkey", "vrid"]].assign(sheet="accepted sample"),
+               com[["check_id", "gvkey", "vrid"]].assign(sheet="common one-word names")]).to_csv(
+        out / f"cnm_review_subsidiaries_key_{tag}.csv", index=False)
+    log(f"subsidiary check: {len(smp):,} accepted matches sampled, {len(com):,} common one-word names to decide "
+        f"(in {path.name})")
+
+
 # ----------------------------------------------------------------------------------------------- report
 def _report(C, man, firm_source, n_firms, Q, R, ex, cand, firms, m04, review, recall, out, subs=None):
     tag = C["TAG"]
@@ -665,8 +776,9 @@ def _report(C, man, firm_source, n_firms, Q, R, ex, cand, firms, m04, review, re
              "enter the firm as subsidiaries"),
             ("  firms that gain at least one subsidiary employer", len(sub_firms), ""),
             ("  of which firms with no match by their own name", len(sub_firms - firms_acc), "new firms covered"),
-            ("  model matches of subsidiary names for review (score >= cutoff, no near tie)",
-             int(subs.review_sub.sum()), "not accepted until reviewed"),
+            ("  exact matches on a common one-word name (e.g. 'Henry', 'Gateway')", int(subs.review_sub.sum()),
+             "not accepted until reviewed"),
+            ("  model-only matches of subsidiary names", int(subs.model_only.sum()), "kept for reference, never used"),
             ("  subsidiary matches blocked: employer belongs to another firm", int(subs.other_firm_conflict.sum()),
              "check by hand"),
         ], columns=["measure", "value", "note"])], ignore_index=True)
@@ -735,10 +847,10 @@ def _report(C, man, firm_source, n_firms, Q, R, ex, cand, firms, m04, review, re
         disagree.to_excel(x, sheet_name="Module 04 disagreements", index=False)
         strata.reset_index().to_excel(x, sheet_name="Review sample", index=False)
         if subs is not None:
-            show_s = ["gvkey", "gvkey_name", "subsidiary_name", "vr_name", "exact_flag", "sub_score", "auto_accept_sub",
-                      "review_sub", "other_firm_conflict", "sub_first_year", "sub_last_year", "vr_emp_median"]
+            show_s = ["gvkey", "gvkey_name", "subsidiary_name", "vr_name", "auto_accept_sub", "review_sub",
+                      "common_word_flag", "other_firm_conflict", "sub_first_year", "sub_last_year", "vr_emp_median"]
             pick = pd.concat([subs[subs.auto_accept_sub].sample(min(300, int(subs.auto_accept_sub.sum())), random_state=1),
-                              subs[subs.review_sub].sample(min(300, int(subs.review_sub.sum())), random_state=1)])
+                              subs[subs.review_sub].sample(min(150, int(subs.review_sub.sum())), random_state=1)])
             pick[show_s].to_excel(x, sheet_name="Subsidiary matches", index=False)
             per = (subs[subs.auto_accept_sub].groupby("gvkey").agg(firm=("gvkey_name", "first"),
                                                                    subsidiary_employers=("vrid", "nunique"),
