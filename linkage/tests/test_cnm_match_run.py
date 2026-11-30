@@ -20,6 +20,7 @@ FIRMS = [("001690", "APPLE INC", 110), ("012141", "MICROSOFT CORP", 118), ("0248
          ("066666", "AMERICAN", 3.0), ("077777", "AIR EXPRESS INTERNATIONAL CP", 5.0),
          ("088888", "INSTALLED BLDG PRODUCTS INC", 9.0), ("099999", "OLDCO INDUSTRIES", 4.0)]
 comp = pd.DataFrame([{"gvkey": g, "fyear": y, "conm": n, "emp": e, "indfmt": "INDL", "state": "CA", "naics": "5112",
+                      "tic": n[:4], "weburl": f"www.{n.split()[0].lower()}.com", "sale": 100.0, "at": 200.0,
                       "cik": {"001690": "0000320193", "012141": "0000789019"}.get(g)}
                      for g, n, e in FIRMS for y in range(2010, 2023)])
 comp.loc[(comp.gvkey == "009999") & (comp.fyear > 2014), "indfmt"] = "FS"      # leaves the INDL file after 2014
@@ -43,7 +44,8 @@ cols = ["cik", "gvkey", "accession", "coname", "fdate", "rdate", "secpdate", "su
         "location", "country_code", "subdiv_code", "form", "extype", "ex21url", "formurl"]
 sub_rows = [
     ["0000320193", "001690", "a1", "APPLE INC", "2016-10-26", "2016-09-24", "", "Beats Electronics, LLC",
-     "Beats Electronics LLC", "California", "US", "CA", "10-K", "EX-21.1", "", ""],
+     "Beats Electronics LLC", "California", "US", "CA", "10-K", "EX-21.1",
+     "https://www.sec.gov/Archives/edgar/data/320193/000032019316000070/a10-kexhibit2112016.htm", ""],
     ["0000320193", "001690", "a1", "APPLE INC", "2016-10-26", "2016-09-24", "", "Apple Operations Europe",
      "Apple Operations Europe", "Ireland", "IE", "None", "10-K", "EX-21.1", "", ""],              # not US: dropped
     ["0000789019", "000000", "m1", "MICROSOFT CORP", "2017-08-02", "2017-06-30", "", "LinkedIn Corporation",
@@ -59,7 +61,8 @@ sub_rows = [
     ["0000320193", "001690", "a2", "APPLE INC", "2018-10-26", "2018-09-24", "", "Henry Co LLC",
      "Henry Co LLC", "California", "US", "CA", "10-K", "EX-21", "", ""],                          # common one word
     ["0000789019", "012141", "m5", "MICROSOFT CORP", "2018-08-02", "2018-06-30", "", "Teavana Corp",
-     "Teavana Corp", "Washington", "US", "WA", "10-K", "EX-21", "", ""],                          # rare one word
+     "Teavana Corp", "Washington", "US", "WA", "10-K", "EX-21",
+     "https://www.sec.gov/Archives/edgar/data/789019/000156459018019062/msft-ex21_8.htm", ""],                          # rare one word
 ]
 csvp = tmp / "subs.csv"
 pd.DataFrame(sub_rows, columns=cols).to_csv(csvp, index=False)
@@ -164,6 +167,59 @@ check("model-only subsidiary matches are never accepted or reviewed",
 check("subsidiary check sheet written", (out / "cnm_review_subsidiaries_v2.xlsx").exists())
 check("report has the subsidiary sheets", {"Subsidiary matches", "Firms with most subsidiaries"}
       <= set(pd.ExcelFile(out / "cnm_run_report_v2.xlsx").sheet_names))
+# ---------------- the traceability workbook (cnm_trace_report)
+import cnm_trace_report as ctr  # noqa: E402
+from openpyxl import load_workbook  # noqa: E402
+cfg = {"COMP": tmp / "comp.csv", "DIPI": tmp / "dipi.csv", "VR": tmp / "vr.parquet", "PANEL": tmp / "panel.csv",
+       "OUT": tmp / "out", "TAG": "v2", "SUBS": tmp / "Subs_*.zip"}
+tp = ctr.build(cfg)
+check("trace workbook written", tp.exists())
+wbk = load_workbook(tp)
+check("trace workbook has all its sheets", wbk.sheetnames == ["Title", "Walkthrough", "Firm summary", "Employer links",
+                                                              "Exhibit 21 filings", "Weights by year", "Firm-year panel",
+                                                              "Review lists", "Rules and assumptions", "Sources",
+                                                              "Data dictionary"])
+check("title page names the research team", "Prepared for the Research Team" in
+      [c.value for c in wbk["Title"]["B"] if c.value])
+fsum = pd.read_excel(tp, sheet_name="Firm summary", dtype={"gvkey": str})
+check("one row per Paper-1 firm in Firm summary", len(fsum) == len(firms) and fsum.gvkey.str.len().eq(6).all())
+check("Apple is matched by its own name", fsum.set_index("gvkey").match_status["001690"] == "matched by own name (exact)")
+links = pd.read_excel(tp, sheet_name="Employer links", dtype={"gvkey": str, "vrid": str, "fiscal_years_listed": str})
+check("Beats is an accepted subsidiary link of Apple with its Exhibit 21 year",
+      ((links.gvkey == "001690") & (links.vrid == "v_beats") & links.relation.eq("subsidiary")
+       & links.status.eq("accepted (provisional)") & links.fiscal_years_listed.astype(str).eq("2016")).any())
+check("Henry is listed as pending review", ((links.vrid == "v_henry") & links.status.eq("pending review")).any())
+ws_l = wbk["Employer links"]
+urls = [c.hyperlink.target for row in ws_l.iter_rows() for c in row if c.hyperlink is not None]
+check("Exhibit 21 links point to SEC EDGAR", any("sec.gov/Archives/edgar/data/320193" in u for u in urls))
+ws_f = wbk["Firm summary"]
+furls = [c.hyperlink.target for row in ws_f.iter_rows() for c in row if c.hyperlink is not None]
+check("firm rows link to SEC EDGAR by CIK and to the website",
+      any("CIK=0000320193" in u for u in furls) and any("www.apple.com" in u for u in furls))
+rules = pd.read_excel(tp, sheet_name="Rules and assumptions")
+rurls = [c.hyperlink.target + ("#" + c.hyperlink.location if c.hyperlink.location else "")
+         for row in wbk["Rules and assumptions"].iter_rows() for c in row if c.hyperlink is not None]
+check("every rule links to a line of code on GitHub", len(rurls) == len(rules.dropna(subset=["Why"]))
+      and all("github.com/mitdesai01/literature-universe/blob/" in u and "#L" in u for u in rurls))
+check("no political column in any sheet", not any(c in pd.read_excel(tp, sheet_name=s).columns for s in wbk.sheetnames
+                                                   for c in ("ceo_lib", "emp_lib", "incongruence", "dem_workers_raw")))
+pan = pd.read_excel(tp, sheet_name="Firm-year panel", dtype={"gvkey": str})
+wts = pd.read_excel(tp, sheet_name="Weights by year", dtype={"gvkey": str, "vrid": str})
+check("weights sum to 1 in every firm-year", wts.groupby("key").weight.sum().round(6).eq(1).all())
+check("panel workers equal the sum of the weights rows", (pan.set_index("key").vr_workers.reindex(
+      wts.groupby("key").employee_count.sum().index) == wts.groupby("key").employee_count.sum()).all())
+check("Beats counts for Apple only around the year it was listed (2015-2017)",
+      set(wts[(wts.vrid == "v_beats")].fyear) == {2015, 2016, 2017})
+import glob as _g, subprocess as _sp, json as _js  # noqa: E401,E402
+rc = _g.glob("/root/.claude/skills/synced/*/xlsx/scripts/recalc.py")
+if rc:
+    out_ = _sp.run([sys.executable, rc[0], str(tp), "120"], capture_output=True, text=True).stdout
+    res_ = _js.loads(out_[out_.index("{"):])
+    check(f"every formula evaluates without an error ({res_.get('total_formulas')} formulas)",
+          res_.get("status") == "success")
+    pan2 = pd.read_excel(tp, sheet_name="Firm-year panel", dtype={"gvkey": str})
+    check("recalculated formulas give the same numbers", (pan2.vr_workers.fillna(0) == pan.vr_workers.fillna(0)).all())
+
 shutil.rmtree(tmp, ignore_errors=True)
 print(f"\n{sum(checks)}/{len(checks)} checks passed")
 sys.exit(0 if all(checks) else 1)
