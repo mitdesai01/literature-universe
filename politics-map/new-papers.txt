@@ -1,0 +1,6 @@
+# Add one DOI per line, then commit. The map updates itself in a few minutes.
+# DOI links and arXiv links work too. To choose the theme yourself, add it after a | sign:
+#   10.1234/example | Immigration
+# Lines that start with # are ignored. Papers already on the map are skipped.
+
+10.2139/ssrn.7247279

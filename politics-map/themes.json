@@ -1,0 +1,198 @@
+[
+{
+"name": "CEO and board ideology",
+"desc": "How the political leanings of chief executives, top teams and directors shape what firms do.",
+"color": "#d8261c",
+"at": [
+0.164,
+-0.111,
+0.543
+],
+"gt": [
+0.276,
+-0.572
+]
+},
+{
+"name": "Partisanship and polarization at work",
+"desc": "Political identity, ideological fit and polarization among employees, teams, followers and whole organizations.",
+"color": "#f08019",
+"at": [
+-0.33,
+0.086,
+0.461
+],
+"gt": [
+0.316,
+-0.145
+]
+},
+{
+"name": "CEO and corporate activism",
+"desc": "Firms and CEOs taking public stands on contested social and political issues, and how audiences react.",
+"color": "#c79a00",
+"at": [
+-0.092,
+-0.369,
+-0.413
+],
+"gt": [
+-0.107,
+-0.715
+]
+},
+{
+"name": "Lobbying and corporate political activity",
+"desc": "Lobbying, campaign giving and other ways firms try to influence policy.",
+"color": "#2a6fb0",
+"at": [
+0.127,
+0.471,
+0.458
+],
+"gt": [
+0.719,
+0.159
+]
+},
+{
+"name": "Nonmarket strategy",
+"desc": "Strategy toward governments, regulators and publics, and how it fits with market strategy.",
+"color": "#5fa8d8",
+"at": [
+0.453,
+-0.055,
+-0.201
+],
+"gt": [
+-0.041,
+-0.336
+]
+},
+{
+"name": "Political ties and the state",
+"desc": "What connections to officials, politicians and state owners give firms, and what they cost.",
+"color": "#128a7d",
+"at": [
+0.388,
+0.498,
+-0.115
+],
+"gt": [
+0.459,
+0.652
+]
+},
+{
+"name": "Geopolitics, sanctions and decoupling",
+"desc": "Interstate rivalry, sanctions, export controls and war as conditions firms must manage.",
+"color": "#8a2f5f",
+"at": [
+0.024,
+0.155,
+-0.417
+],
+"gt": [
+-0.354,
+0.361
+]
+},
+{
+"name": "Political risk and policy uncertainty",
+"desc": "How firms and multinationals respond to unstable or unpredictable policy and politics.",
+"color": "#d1609a",
+"at": [
+-0.191,
+0.52,
+-0.053
+],
+"gt": [
+-0.026,
+0.675
+]
+},
+{
+"name": "Populism, nationalism and democracy",
+"desc": "Business under populist, nationalist, authoritarian or eroding democratic politics.",
+"color": "#7a4fc0",
+"at": [
+0.078,
+-0.258,
+0.054
+],
+"gt": [
+-0.058,
+0.043
+]
+},
+{
+"name": "Immigration and global talent",
+"desc": "Immigration policy, foreign-born workers and the firms that rely on them.",
+"color": "#1f9e4d",
+"at": [
+0.038,
+0.161,
+0.084
+],
+"gt": [
+-0.021,
+0.342
+]
+},
+{
+"name": "Political skill and perceived politics",
+"desc": "Individual political skill and employees' sense that their workplace is political.",
+"color": "#a0673a",
+"at": [
+-0.489,
+0.006,
+-0.534
+],
+"gt": [
+-0.755,
+0.178
+]
+},
+{
+"name": "Power and politics inside organizations",
+"desc": "Power, coalitions, resistance and politicized work inside organizations.",
+"color": "#6d7680",
+"at": [
+-0.437,
+-0.472,
+0.241
+],
+"gt": [
+-0.562,
+-0.51
+]
+},
+{
+"name": "Political CSR and business ethics",
+"desc": "The corporation as a political actor with civic duties, and the ethics of that role.",
+"color": "#93a82e",
+"at": [
+0.52,
+0.112,
+0.254
+],
+"gt": [
+0.258,
+0.256
+]
+},
+{
+"name": "Political economy of industries",
+"desc": "Regulation, industrial policy, governance and the political economy of sectors and technologies.",
+"color": "#4b5f9e",
+"at": [
+-0.324,
+0.015,
+-0.051
+],
+"gt": [
+-0.427,
+-0.046
+]
+}
+]

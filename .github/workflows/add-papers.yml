@@ -1,0 +1,36 @@
+name: Add papers to the politics map
+
+on:
+  push:
+    branches: [main]
+    paths: [politics-map/new-papers.txt, politics-map/add_papers.py]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: politics-map
+
+jobs:
+  add:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - run: python3 politics-map/add_papers.py
+      - name: Save the map and rebuild the site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet -- politics-map/papers.json; then echo "Nothing new"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Add papers from new-papers.txt" politics-map/papers.json
+          git pull --rebase origin main
+          git push
+          # A push made with this token does not start a Pages build, so ask for one.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds"
